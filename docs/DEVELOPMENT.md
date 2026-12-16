@@ -1,0 +1,77 @@
+# 开发与发布
+
+仓库提供[英文使用说明](../README.md)和[中文使用说明](../README.zh-CN.md)。构建便携版时会将两版合并为一份离线 `README.md`，保留语言切换链接并移除演示动图。本文说明如何在 Windows x64 上运行、验证和打包 SerialDuo。
+
+## 本地开发
+
+安装 Node.js 24、Rust stable MSVC、MSVC C++ 工具链、Windows SDK 和 WebView2 运行时。在仓库根目录打开 PowerShell。
+
+```powershell
+npm ci
+npm run tauri dev
+```
+
+Tauri 会启动 Vite，开发地址为 `127.0.0.1:1420`。如需验证串口、剪贴板或系统对话框，请在 Tauri 窗口操作。单独运行 `npm run dev` 只启动前端服务。开发窗口和便携版都使用单实例机制，调试前先确认已有窗口和采集任务可以结束。
+
+| 修改内容 | 从这里开始 |
+| --- | --- |
+| 窗口布局、串口选择、后台状态与重连 | [App.tsx](../src/App.tsx)、[useHub.ts](../src/ui/useHub.ts)、[reconnect.ts](../src/ui/reconnect.ts) |
+| 实时输出、历史查询、交互终端和发送 | [TerminalPanel.tsx](../src/TerminalPanel.tsx)、[terminal/](../src/terminal/) |
+| 前端调用与 Tauri 命令、托盘行为 | [bridge.ts](../src/bridge.ts)、[desktop.rs](../src-tauri/src/desktop.rs) |
+| 进程入口、后台连接与 MCP 工具参数 | [main.rs](../src-tauri/src/main.rs)、[service.rs](../src-tauri/src/service.rs)、[mcp.rs](../src-tauri/src/mcp.rs) |
+| 设备、读写、独占、Telnet 与长输出采集 | [hub.rs](../src-tauri/src/hub.rs)、[hub/](../src-tauri/src/hub/) |
+| 配置、日志轮转、历史检索与导出 | [config.rs](../src-tauri/src/config.rs)、[journal.rs](../src-tauri/src/journal.rs) |
+
+## 验证
+
+安装依赖后，可分别运行以下检查。前端构建会更新 `dist/`，带 `custom-protocol` 的 Rust 构建使用该目录中的资源。
+
+```powershell
+npm test
+npm run build
+cargo test --locked --release --features custom-protocol --manifest-path src-tauri/Cargo.toml
+```
+
+- 前端单元测试覆盖日志解码、清屏游标、发送格式、终端跟随、串口排序与筛选、断开限制和重连判断。构建还会执行 TypeScript 类型检查。
+- Rust 测试使用内存串口、回环 Telnet 和临时目录，覆盖读写、独占、采集、配置和历史日志。
+- 便携版集成测试需要先生成可执行文件。它会把程序复制到临时目录，启动两个 MCP 会话，检查后台复用、工具参数和初始串口状态。完整执行顺序见 [Windows 测试工作流](../.github/workflows/test.yml)。
+
+### 界面与设备检查
+
+| 场景 | 操作与预期 |
+| --- | --- |
+| 语言与主题 | 打开全局设置，切换语言和主题，放弃更改应保留原设置。保存后检查主窗口、托盘菜单、标题栏和交互终端，重开窗口应保留选择。切换 Windows 明暗设置时，仅跟随系统模式应同步变化。切换过程中草稿、暂停和串口连接应保留，TX 不应增加。 |
+| 侧栏与草稿 | 在 A 输入未发送的草稿，筛选 B 或右键 B 后取消。工作区仍为 A，选中行高度不变。显式切到 B 再回 A，展开指令发送，草稿应保留。 |
+| 离线保留 | 仅置顶的串口离线启动时仍可查历史。取消置顶后应恢复原先的手动保留设置。重插后只显示一项。 |
+| 滚动到末尾 | 给实时输出和交互终端持续追加多屏内容。点击某行、上翻或定位搜索结果后，画面应停留在原处。连续点击两次“滚动到末尾”仍跟随新输出。 |
+| 焦点与暂停 | 在可写的模拟交互终端按 `Ctrl+F`、`Ctrl+K`、`Esc` 后输入一个字符。字符应留在侧栏，TX 不增加。暂停后再点当前页签或切走再切回，仍应只读。 |
+| 搜索与菜单 | 搜索和换行符菜单再次单击应收起。关闭历史搜索后应恢复最近记录，保留清屏时间限制。 |
+| 切换历史记录 | 在有日志的串口上切换实时和历史标签。查询立即发出，300 毫秒内返回时不显示“正在查找…”和占位图标。慢查询会显示提示，完成后显示结果。 |
+| 查询期间切换或清屏 | 在查询结束前切换串口或按 `Ctrl+L`。旧请求的结果和定时提示都不能覆盖新界面。确认导出仍可读取清屏前保留的接收记录。 |
+| 多客户端共享 | 在测试设备上连接桌面窗口和本机 Telnet。分配写入独占后，其他客户端应能继续读取，写入应被拒绝，解锁后不补发。 |
+| 真机连接 | 用已确认型号和串口参数的测试设备核实波特率、DTR/RTS、热插拔和自动重连。更换设备前先关闭重连。 |
+
+记录验证结果时分开说明自动化测试、模拟界面和真机检查。硬件驱动和控制线行为需要实机验证。
+
+## 构建安装包和便携版
+
+打包前核对 [package.json](../package.json)、[Cargo.toml](../src-tauri/Cargo.toml) 和 [tauri.conf.json](../src-tauri/tauri.conf.json) 的版本，检查窗口标题和两个锁文件是否同步。
+
+### Windows 安装包
+
+运行 `npm run setup` 生成 `src-tauri/target/release/bundle/nsis/SerialDuo_<版本>_x64-setup.exe`。首次打包需要联网下载 NSIS 工具。安装包使用当前用户目录，目标电脑缺少 WebView2 时需要联网下载运行时。打包不会改写便携版目录。
+
+交互安装时分别选择中文和英文，核对欢迎页及新目录首次启动的界面语言。应用默认使用中文，[安装脚本](../src-tauri/installer/hooks.nsh) 仅在选择英语且设置文件不存在时写入英文偏好。在原目录重装时，验证已有的 `config/settings.json` 保持不变。
+
+### 便携版
+
+[打包脚本](../scripts/portable.ps1) 会更新 `portable/SerialDuo/` 下的程序、README 和许可证，并重新生成同版本 ZIP。先确认串口任务已结束，停止后台，退出使用该程序的窗口和 MCP 会话。
+
+```powershell
+npm run portable
+node --test tests/portable.test.mjs
+```
+
+用 `portable/SerialDuo/SerialDuo.exe` 或根目录的 `SerialDuo.cmd` 启动。需要桌面和开始菜单入口时运行 [shortcut.ps1](../scripts/shortcut.ps1)。
+
+只分发 `portable/SerialDuo-<版本>-windows-x64.zip`。确认压缩包仅含 `SerialDuo.exe`、`README.md` 和 `LICENSE`。运行目录可能包含本机配置、命令、后台凭据和串口日志，不可直接打包。

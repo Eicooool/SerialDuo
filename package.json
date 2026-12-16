@@ -1,0 +1,32 @@
+{
+  "name": "serialduo",
+  "version": "2.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 1420 --strictPort",
+    "build": "tsc --noEmit && vite build",
+    "test": "node --experimental-strip-types --test src/terminal/*.test.mjs src/ui/*.test.mjs",
+    "tauri": "tauri",
+    "setup": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/portable.ps1 -Setup",
+    "portable": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/portable.ps1"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2",
+    "@tauri-apps/plugin-dialog": "^2",
+    "@tauri-apps/plugin-clipboard-manager": "^2",
+    "@xterm/xterm": "^6",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/addon-search": "^0.16.0",
+    "lucide-react": "^0.577.0",
+    "react": "^19",
+    "react-dom": "^19"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "typescript": "~5.9.3",
+    "vite": "^7.3.0"
+  }
+}

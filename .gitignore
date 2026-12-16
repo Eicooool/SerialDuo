@@ -1,0 +1,10 @@
+/build/
+/dist/
+/node_modules/
+/portable/
+/src-tauri/gen/
+/src-tauri/target/
+*.log
+*.jsonl
+*.token
+.env
