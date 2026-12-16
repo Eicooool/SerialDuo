@@ -2,6 +2,11 @@
 
 [English](README.md) · **简体中文** · [下载 Windows x64 版](https://github.com/Eicooool/SerialDuo/releases/latest)
 
+[![CI](https://github.com/Eicooool/SerialDuo/actions/workflows/test.yml/badge.svg)](https://github.com/Eicooool/SerialDuo/actions/workflows/test.yml)
+[![Release](https://img.shields.io/github/v/release/Eicooool/SerialDuo)](https://github.com/Eicooool/SerialDuo/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey.svg)](#quick-start)
+
 **一个串口，人和 AI 一起调试。**
 
 开发板又重启了。你在终端里敲下 `uptime`，AI 同时回查上一次的 `watchdog` 记录。你们都能看到设备的响应，不用轮流让出 COM 口，也不用把几千行日志粘进对话框。
@@ -20,6 +25,8 @@ SerialDuo 是面向嵌入式开发的 **Windows x64 串口工具**，提供安�
 
 运行 `SerialDuo_<版本>_x64-setup.exe`，选择 **中文(简体)** 或 **English**。安装程序默认安装到当前用户的 `%LOCALAPPDATA%\SerialDuo`。首次安装时应用沿用所选语言，在原目录重装会保留已有设置。
 
+> 安装包暂未做代码签名，首次运行时 Windows SmartScreen 可能弹出警告，点击**更多信息 → 仍要运行**即可。
+
 使用便携版时，将 ZIP 解压到可写的本地目录，并确认已安装 WebView2 运行时。如果手上是源码，请先[构建安装包或便携包](#源码与许可)。
 
 ### 连接设备
@@ -37,6 +44,31 @@ SerialDuo 是面向嵌入式开发的 **Windows x64 串口工具**，提供安�
 command = 'C:\Tools\SerialDuo\SerialDuo.exe'
 args = ["mcp"]
 ```
+
+### 接入其他 MCP 客户端
+
+SerialDuo 是标准的 stdio MCP 服务器，运行 `SerialDuo.exe mcp` 即可。任何 MCP 客户端都指向你已启动的那份 `SerialDuo.exe`，才能与桌面窗口共用后台。
+
+Claude Code：
+
+```powershell
+claude mcp add serialduo -- C:\Tools\SerialDuo\SerialDuo.exe mcp
+```
+
+Cursor（`~/.cursor/mcp.json`）和 Claude Desktop（`claude_desktop_config.json`）：
+
+```json
+{
+  "mcpServers": {
+    "serialduo": {
+      "command": "C:\\Tools\\SerialDuo\\SerialDuo.exe",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+VS Code（`.vscode/mcp.json`）结构相同，只是键名用 `servers` 而不是 `mcpServers`。
 
 ### 让 Codex 查一次日志
 

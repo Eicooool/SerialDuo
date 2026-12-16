@@ -1,0 +1,30 @@
+name: Bug report / 问题反馈
+description: Report a problem with SerialDuo
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: SerialDuo version / 版本
+      placeholder: 2.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: package
+    attributes:
+      label: Package / 安装方式
+      options: [Installer / 安装版, Portable ZIP / 便携版, Built from source / 源码构建]
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened? / 发生了什么
+      description: Steps to reproduce, expected vs actual behavior. Remove any credentials or private log content before posting. / 复现步骤、预期与实际表现。提交前请删掉日志中的凭据等私密内容。
+    validations:
+      required: true
+  - type: textarea
+    id: device
+    attributes:
+      label: Device and port settings / 设备与串口参数
+      placeholder: "ESP32-S3 dev board, COM6, 115200 8N1"
