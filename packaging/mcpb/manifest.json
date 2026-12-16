@@ -1,0 +1,43 @@
+{
+  "manifest_version": "0.3",
+  "name": "serialduo",
+  "display_name": "SerialDuo",
+  "version": "2.1.0",
+  "description": "Share one Windows COM port between your terminal, Telnet clients and AI assistants over MCP.",
+  "long_description": "SerialDuo opens a Windows COM port once in a local service and shares it between the desktop terminal, local Telnet clients such as WindTerm, and AI assistants over MCP. Each session reads at its own pace, saved history stays searchable after disconnect, and write access can be handed off exclusively to one session.\n\nInstall SerialDuo first from the GitHub release, then pick the same SerialDuo.exe you launch for the desktop window so the MCP session shares its service.",
+  "author": { "name": "Eicooool", "url": "https://github.com/Eicooool" },
+  "homepage": "https://github.com/Eicooool/SerialDuo",
+  "documentation": "https://github.com/Eicooool/SerialDuo#readme",
+  "license": "MIT",
+  "keywords": ["serial-port", "uart", "embedded", "mcp", "windows", "telnet"],
+  "server": {
+    "type": "binary",
+    "entry_point": "server/SerialDuo.exe",
+    "mcp_config": {
+      "command": "${user_config.exe_path}",
+      "args": ["mcp"]
+    }
+  },
+  "user_config": {
+    "exe_path": {
+      "type": "file",
+      "title": "SerialDuo.exe path",
+      "description": "Path to your installed SerialDuo.exe (install SerialDuo first from the GitHub release). Pick the same executable you launch for the desktop window so both share one service.",
+      "required": true
+    }
+  },
+  "tools": [
+    { "name": "list_ports", "description": "List serial ports and which ones the service already manages" },
+    { "name": "port_status", "description": "Show a port's settings, connection state and write access" },
+    { "name": "open_port", "description": "Open a serial port with given settings" },
+    { "name": "close_port", "description": "Close a serial port for all sessions" },
+    { "name": "read_output", "description": "Read recent received output" },
+    { "name": "search_history", "description": "Search saved received history, including after disconnect" },
+    { "name": "send", "description": "Send text to the port" },
+    { "name": "send_bytes", "description": "Send raw bytes to the port" },
+    { "name": "execute", "description": "Send a command and capture its response, with long output saved to a file" },
+    { "name": "lock_port", "description": "Take exclusive write access to a port" },
+    { "name": "unlock_port", "description": "Release exclusive write access" }
+  ],
+  "compatibility": { "platforms": ["win32"] }
+}
