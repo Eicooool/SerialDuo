@@ -2,6 +2,11 @@
 
 **English** · [简体中文](README.zh-CN.md) · [Download for Windows x64](https://github.com/Eicooool/SerialDuo/releases/latest)
 
+[![CI](https://github.com/Eicooool/SerialDuo/actions/workflows/test.yml/badge.svg)](https://github.com/Eicooool/SerialDuo/actions/workflows/test.yml)
+[![Release](https://img.shields.io/github/v/release/Eicooool/SerialDuo)](https://github.com/Eicooool/SerialDuo/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey.svg)](#quick-start)
+
 **Share one serial port with your AI assistant.**
 
 Your board just rebooted. You type `uptime` while your assistant searches the logs for the last `watchdog` event. You both see the board’s reply without disconnecting the terminal or pasting thousands of log lines into chat.
@@ -19,6 +24,8 @@ SerialDuo is a **serial terminal for Windows x64** available as an installer or 
 ## Quick start
 
 Run `SerialDuo_<version>_x64-setup.exe` and choose **English** or **中文(简体)**. Setup installs for the current user in `%LOCALAPPDATA%\SerialDuo` by default. A new profile uses the language you chose. Reinstalling in the same folder keeps your saved preferences.
+
+> The installer is not code-signed yet, so Windows SmartScreen may warn on first run. Choose **More info → Run anyway**.
 
 For the portable version, extract the ZIP to a writable local folder and make sure the WebView2 Runtime is installed. If you have the source, [build either package](#build-from-source).
 
@@ -39,6 +46,31 @@ Add this entry to your Codex `config.toml`. Set `command` to the absolute path o
 command = 'C:\Tools\SerialDuo\SerialDuo.exe'
 args = ["mcp"]
 ```
+
+### Other MCP clients
+
+SerialDuo is a standard stdio MCP server: run `SerialDuo.exe mcp`. Point any MCP client at the same `SerialDuo.exe` you launched so it shares the service with the desktop window.
+
+Claude Code:
+
+```powershell
+claude mcp add serialduo -- C:\Tools\SerialDuo\SerialDuo.exe mcp
+```
+
+Cursor (`~/.cursor/mcp.json`) and Claude Desktop (`claude_desktop_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "serialduo": {
+      "command": "C:\\Tools\\SerialDuo\\SerialDuo.exe",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+VS Code (`.vscode/mcp.json`) uses the same shape with a `servers` key instead of `mcpServers`.
 
 ### Try a read-only log search
 
