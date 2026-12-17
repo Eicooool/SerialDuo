@@ -7,6 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey.svg)](#quick-start)
 [![Eicooool/SerialDuo MCP server](https://glama.ai/mcp/servers/Eicooool/SerialDuo/badges/score.svg)](https://glama.ai/mcp/servers/Eicooool/SerialDuo)
+[![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/eicooool/serialduo)
 
 **Share one serial port with your AI assistant.**
 
