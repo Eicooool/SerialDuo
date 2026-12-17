@@ -2,9 +2,9 @@
   "manifest_version": "0.3",
   "name": "serialduo",
   "display_name": "SerialDuo",
-  "version": "2.1.1",
+  "version": "2.2.0",
   "description": "Share one Windows COM port between your terminal, Telnet clients and AI assistants over MCP.",
-  "long_description": "SerialDuo opens a Windows COM port once in a local service and shares it between the desktop terminal, local Telnet clients such as WindTerm, and AI assistants over MCP. Each session reads at its own pace, saved history stays searchable after disconnect, and write access can be handed off exclusively to one session.\n\nInstall SerialDuo first from the GitHub release, then pick the same SerialDuo.exe you launch for the desktop window so the MCP session shares its service.",
+  "long_description": "SerialDuo opens a Windows COM port once in a local service and shares it between the desktop terminal, local Telnet clients such as WindTerm, and AI assistants over MCP. Each session reads at its own pace, saved history stays searchable after disconnect, and write access can be handed off exclusively to one session.\n\nThis bundle includes SerialDuo for Windows x64. It starts the service on demand and shares it with compatible copies of SerialDuo running under the same Windows account.",
   "author": { "name": "Eicooool", "url": "https://github.com/Eicooool" },
   "homepage": "https://github.com/Eicooool/SerialDuo",
   "documentation": "https://github.com/Eicooool/SerialDuo#readme",
@@ -14,16 +14,8 @@
     "type": "binary",
     "entry_point": "server/SerialDuo.exe",
     "mcp_config": {
-      "command": "${user_config.exe_path}",
+      "command": "${__dirname}/server/SerialDuo.exe",
       "args": ["mcp"]
-    }
-  },
-  "user_config": {
-    "exe_path": {
-      "type": "file",
-      "title": "SerialDuo.exe path",
-      "description": "Path to your installed SerialDuo.exe (install SerialDuo first from the GitHub release). Pick the same executable you launch for the desktop window so both share one service.",
-      "required": true
     }
   },
   "tools": [

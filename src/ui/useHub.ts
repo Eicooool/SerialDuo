@@ -70,6 +70,7 @@ export function useHub(notify: (message: string) => void) {
       if (instance.current !== data.instance_id) {
         owned.current.clear();
         instance.current = data.instance_id;
+        if (data.version_warning) notify(data.version_warning);
       }
       const sessions = owned.current;
       for (const [port, info] of sessions) {

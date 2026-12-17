@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.2.0 — 2026-12-17
+
+- One desktop window and multiple MCP sessions share a service per Windows account across installation folders. Compatible versions can connect with a warning. An incompatible service must be stopped manually with the original version.
+- The Windows x64 MCPB includes `SerialDuo.exe`. No separate installation or path selection is required.
+- Logs and logging preferences are shared under `%LOCALAPPDATA%\SerialDuo` by default. Desktop preferences, port settings and commands stay with each copy.
+- Before upgrading from 2.1.x, stop each old service in its original folder. Settings and logs are not migrated automatically. Reapply any custom log path and rotation settings.
+
 ## 2.1.1 — 2026-12-17
 
 - On first launch, the portable app uses Simplified Chinese when it is the Windows display language and English otherwise. It remembers that choice.

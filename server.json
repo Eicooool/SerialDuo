@@ -3,7 +3,7 @@
   "name": "io.github.Eicooool/serialduo",
   "title": "SerialDuo",
   "description": "Share one Windows COM port between your terminal, Telnet clients and AI assistants over MCP.",
-  "version": "2.1.1",
+  "version": "2.2.0",
   "repository": {
     "url": "https://github.com/Eicooool/SerialDuo",
     "source": "github"
@@ -11,8 +11,8 @@
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/Eicooool/SerialDuo/releases/download/v2.1.1/serialduo-mcp-win32.mcpb",
-      "fileSha256": "e84d24888451487f47666a21d2eb927e6cb5e94563e7bf9625b2425db687e935",
+      "identifier": "https://github.com/Eicooool/SerialDuo/releases/download/v2.2.0/serialduo-mcp-win32.mcpb",
+      "fileSha256": "cf002903ae437e174d97aa3c196b1dae255d8db4f98e3cbf06255bc46beabc8c",
       "transport": { "type": "stdio" }
     }
   ]

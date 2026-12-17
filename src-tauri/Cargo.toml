@@ -1,6 +1,6 @@
 [package]
 name = "serialduo"
-version = "2.1.1"
+version = "2.2.0"
 description = "SerialDuo"
 edition = "2021"
 license = "MIT"

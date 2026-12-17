@@ -13,6 +13,14 @@ pub fn home() -> Result<PathBuf> {
     Ok(root.parent().ok_or("无法确定程序目录")?.to_owned())
 }
 
+pub fn user_home() -> Result<PathBuf> {
+    let root = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("未设置 LOCALAPPDATA")?);
+    if !root.is_absolute() {
+        return Err("LOCALAPPDATA 必须是绝对路径".into());
+    }
+    Ok(root.join("SerialDuo"))
+}
+
 pub fn write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
@@ -27,7 +35,7 @@ const PORT_KEYS: &[&str] = &["aliases", "pins", "top", "configs", "baud"];
 const DEFAULTS: &str = r#"{
     "defaults":{"baudrate":115200,"bytesize":8,"parity":"N","stopbits":1,"flow_control":"none","rts":false,"dtr":false},
     "language":"zh-CN","theme":"light",
-    "directory":"","encoding":"utf-8","font_size":13,"daily":false,"tray":false,"reconnect":false,
+    "encoding":"utf-8","font_size":13,"tray":false,"reconnect":false,
     "error_words":["ERROR"],"warning_words":["WARN"],
     "pins":[],"top":[],"aliases":{},"configs":{},
     "baud":{"COM6":1500000,"COM9":1500000,"COM10":1500000,"COM11":1500000},
@@ -39,6 +47,8 @@ fn filename(key: &str) -> &'static str {
         "ports.json"
     } else if key == "presets" {
         "commands.json"
+    } else if matches!(key, "directory" | "daily") {
+        "logging.json"
     } else {
         "settings.json"
     }
@@ -59,7 +69,37 @@ fn initial_language(ui_language: u16) -> &'static str {
     }
 }
 
-pub fn read(dir: &Path) -> Result<Value> {
+fn read_logging(shared: &Path) -> Result<Value> {
+    match fs::read(shared.join("config/logging.json")) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("logging.json: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(json!({"directory": "", "daily": false}))
+        }
+        Err(e) => Err(err(e)),
+    }
+}
+
+fn logging_options(p: &Value) -> Result<(&str, bool)> {
+    let path = p["directory"].as_str().ok_or("日志目录格式错误")?;
+    if !path.is_empty() && !Path::new(path).is_absolute() {
+        return Err("日志目录必须是绝对路径".into());
+    }
+    let daily = p["daily"].as_bool().ok_or("日志轮转设置格式错误")?;
+    Ok((path, daily))
+}
+
+pub fn logging(shared: &Path) -> Result<(PathBuf, bool)> {
+    let data = read_logging(shared)?;
+    let (path, daily) = logging_options(&data)?;
+    let dir = if path.is_empty() {
+        shared.join("logs")
+    } else {
+        PathBuf::from(path)
+    };
+    Ok((dir, daily))
+}
+
+pub fn read(dir: &Path, shared: &Path) -> Result<Value> {
     let mut prefs: Value = serde_json::from_str(DEFAULTS).unwrap();
     for file in ["settings.json", "ports.json", "commands.json"] {
         let path = dir.join("config").join(file);
@@ -88,15 +128,11 @@ pub fn read(dir: &Path) -> Result<Value> {
             Err(e) => return Err(err(e)),
         }
     }
+    let logs = read_logging(shared)?;
+    prefs["directory"] = logs["directory"].clone();
+    prefs["daily"] = logs["daily"].clone();
     validate(&prefs)?;
     Ok(prefs)
-}
-
-pub fn log_dir(root: &Path, prefs: &Value) -> PathBuf {
-    match prefs["directory"].as_str() {
-        Some(path) if !path.is_empty() => PathBuf::from(path),
-        _ => root.join("logs"),
-    }
 }
 
 fn validate(p: &Value) -> Result<()> {
@@ -108,10 +144,7 @@ fn validate(p: &Value) -> Result<()> {
             return Err(format!("设置项 {k} 格式错误"));
         }
     }
-    let path = p["directory"].as_str().unwrap();
-    if !path.is_empty() && !Path::new(path).is_absolute() {
-        return Err("日志目录必须是绝对路径".into());
-    }
+    logging_options(p)?;
     if !matches!(
         p["encoding"].as_str(),
         Some("utf-8" | "latin-1" | "gb18030")
@@ -156,9 +189,14 @@ fn validate(p: &Value) -> Result<()> {
     Ok(())
 }
 
-pub fn save(root: &Path, prefs: &Value) -> Result<()> {
+pub fn save(dir: &Path, shared: &Path, prefs: &Value) -> Result<()> {
     validate(prefs)?;
-    for file in ["settings.json", "ports.json", "commands.json"] {
+    for (root, file) in [
+        (dir, "settings.json"),
+        (dir, "ports.json"),
+        (dir, "commands.json"),
+        (shared, "logging.json"),
+    ] {
         let path = root.join("config").join(file);
         let mut data = json!({});
         for (key, value) in prefs.as_object().unwrap() {
@@ -188,7 +226,7 @@ fn first_run_language_and_saved_choices() {
     let path = root.join("config/settings.json");
     #[cfg(windows)]
     assert_eq!(
-        read(root).unwrap()["language"],
+        read(root, root).unwrap()["language"],
         initial_language(unsafe { GetUserDefaultUILanguage() })
     );
     for (language, seed) in [
@@ -196,10 +234,10 @@ fn first_run_language_and_saved_choices() {
         ("en", include_str!("../installer/english.json")),
     ] {
         write_file(&path, seed.as_bytes()).unwrap();
-        let prefs = read(root).unwrap();
+        let prefs = read(root, root).unwrap();
         assert_eq!(prefs["language"], language);
-        save(root, &prefs).unwrap();
-        assert_eq!(read(root).unwrap()["language"], language);
+        save(root, root, &prefs).unwrap();
+        assert_eq!(read(root, root).unwrap()["language"], language);
     }
 }
 
@@ -214,23 +252,23 @@ fn ui_choices_default_on_read_and_are_validated_before_save() {
         json!({"tray": true, "language": null, "theme": 0}),
     ] {
         write_file(&path, data.to_string().as_bytes()).unwrap();
-        let prefs = read(root).unwrap();
+        let prefs = read(root, root).unwrap();
         assert_eq!(prefs["language"], "zh-CN");
         assert_eq!(prefs["theme"], "light");
         assert_eq!(prefs["tray"], true);
     }
-    let mut prefs = read(root).unwrap();
+    let mut prefs = read(root, root).unwrap();
     prefs["language"] = json!("en");
     for theme in ["dark", "system"] {
         prefs["theme"] = json!(theme);
-        save(root, &prefs).unwrap();
-        assert_eq!(read(root).unwrap(), prefs);
+        save(root, root, &prefs).unwrap();
+        assert_eq!(read(root, root).unwrap(), prefs);
     }
     for key in ["language", "theme"] {
         let mut invalid = prefs.clone();
         invalid[key] = json!("unknown");
-        assert!(save(root, &invalid).is_err());
-        assert_eq!(read(root).unwrap(), prefs);
+        assert!(save(root, root, &invalid).is_err());
+        assert_eq!(read(root, root).unwrap(), prefs);
     }
 }
 
@@ -238,15 +276,60 @@ fn ui_choices_default_on_read_and_are_validated_before_save() {
 fn portable_save_does_not_mix_settings_and_commands() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let mut prefs = read(root).unwrap();
+    let mut prefs = read(root, root).unwrap();
     prefs["presets"][0] = json!("help");
     prefs["tray"] = json!(true);
-    save(root, &prefs).unwrap();
-    assert_eq!(read(root).unwrap(), prefs);
+    save(root, root, &prefs).unwrap();
+    assert_eq!(read(root, root).unwrap(), prefs);
     assert!(!fs::read_to_string(root.join("config/settings.json"))
         .unwrap()
         .contains("help"));
     prefs["defaults"]["baudrate"] = json!(0);
-    assert!(save(root, &prefs).is_err());
-    assert_eq!(read(root).unwrap()["defaults"]["baudrate"], 115200);
+    assert!(save(root, root, &prefs).is_err());
+    assert_eq!(read(root, root).unwrap()["defaults"]["baudrate"], 115200);
+}
+
+#[test]
+fn copies_share_only_logging_preferences() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("portable-a");
+    let b = dir.path().join("portable-b");
+    let shared = dir.path().join("user");
+    let custom = dir.path().join("custom");
+    let settings = a.join("config/settings.json");
+    write_file(&settings, br#"{"directory":"old","daily":true}"#).unwrap();
+    let mut prefs = read(&a, &shared).unwrap();
+    assert_eq!(prefs["directory"], "");
+    assert_eq!(prefs["daily"], false);
+    assert_eq!(logging(&shared).unwrap(), (shared.join("logs"), false));
+
+    prefs["theme"] = json!("dark");
+    prefs["directory"] = json!(custom);
+    prefs["daily"] = json!(true);
+    save(&a, &shared, &prefs).unwrap();
+    let local: Value = serde_json::from_slice(&fs::read(settings).unwrap()).unwrap();
+    assert!(local.get("directory").is_none() && local.get("daily").is_none());
+    let other = read(&b, &shared).unwrap();
+    assert_eq!(other["theme"], "light");
+    assert_eq!(other["directory"], json!(custom));
+    assert_eq!(other["daily"], true);
+    write_file(&shared.join("config/settings.json"), b"invalid").unwrap();
+    assert_eq!(logging(&shared).unwrap(), (custom, true));
+}
+
+#[test]
+fn invalid_logging_preferences_do_not_fall_back_to_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join("config/logging.json");
+    for data in [
+        "{",
+        "{}",
+        r#"{"directory":"relative","daily":true}"#,
+        r#"{"directory":"","daily":"false"}"#,
+    ] {
+        write_file(&path, data.as_bytes()).unwrap();
+        assert!(logging(root).is_err());
+        assert!(read(root, root).is_err());
+    }
 }
