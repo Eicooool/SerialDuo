@@ -47,7 +47,7 @@ fn quit(app: &AppHandle) {
             return;
         };
         if let Err(message) = client.stop(true) {
-            if let Ok(root) = config::home() {
+            if let Ok(root) = config::user_home() {
                 let _ = std::fs::write(root.join("runtime/gui-error.log"), message);
             }
         }
@@ -58,15 +58,16 @@ fn quit(app: &AppHandle) {
 #[tauri::command]
 fn settings(window: WebviewWindow) -> Result<Value> {
     let root = config::home()?;
-    let prefs = config::read(&root)?;
-    config::save(&root, &prefs)?;
+    let shared = config::user_home()?;
+    let prefs = config::read(&root, &shared)?;
+    config::save(&root, &shared, &prefs)?;
     apply_appearance(&window, &prefs);
     Ok(prefs)
 }
 
 #[tauri::command]
 fn save_settings(window: WebviewWindow, prefs: Value) -> Result<()> {
-    config::save(&config::home()?, &prefs)?;
+    config::save(&config::home()?, &config::user_home()?, &prefs)?;
     apply_appearance(&window, &prefs);
     Ok(())
 }
@@ -158,9 +159,11 @@ fn restore(app: &AppHandle) {
 
 pub fn run() -> Result<()> {
     let root = config::home()?;
+    let shared = config::user_home()?;
     let data = root.join("runtime/webview");
     // 配置读取失败时仍打开窗口，由前端显示错误并允许重试。
-    let (theme, show_label, exit_label) = appearance(&config::read(&root).unwrap_or_default());
+    let (theme, show_label, exit_label) =
+        appearance(&config::read(&root, &shared).unwrap_or_default());
     std::fs::create_dir_all(&data).map_err(err)?;
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| restore(app)))
@@ -209,7 +212,9 @@ pub fn run() -> Result<()> {
         })
         .on_window_event(move |window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                if config::read(&root).is_ok_and(|p| p["tray"] == true) && window.hide().is_ok() {
+                if config::read(&root, &shared).is_ok_and(|p| p["tray"] == true)
+                    && window.hide().is_ok()
+                {
                     api.prevent_close();
                 }
             }

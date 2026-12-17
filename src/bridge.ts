@@ -68,6 +68,7 @@ export interface Inventory {
   default_log_directory: string;
   daily_logs: boolean;
   version: string;
+  version_warning?: string;
   mcp_clients: string[];
 }
 

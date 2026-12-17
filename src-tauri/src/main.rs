@@ -32,7 +32,7 @@ fn main() -> ExitCode {
     };
     if let Err(message) = result {
         if matches!(command, "serve" | "gui") {
-            if let Ok(root) = config::home() {
+            if let Ok(root) = config::user_home() {
                 let _ = std::fs::create_dir_all(root.join("runtime"));
                 let _ = std::fs::write(root.join(format!("runtime/{command}-error.log")), &message);
             }

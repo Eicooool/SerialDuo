@@ -42,7 +42,9 @@ If you have the source, [build either package](#build-from-source).
 
 ### Set up Codex
 
-Add this entry to your Codex `config.toml`. Set `command` to the absolute path of the same `SerialDuo.exe` you launched above so both clients use the same service. Restart the MCP session.
+Starting with 2.2, one desktop window and multiple MCP sessions share a service per Windows account, even across folders and [compatible versions](#exit-and-update).
+
+Add this entry to your Codex `config.toml`. Set `command` to the absolute path of `SerialDuo.exe`, then restart the MCP session.
 
 ```toml
 [mcp_servers.serialduo]
@@ -52,15 +54,15 @@ args = ["mcp"]
 
 ### Other MCP clients
 
-SerialDuo is a standard stdio MCP server: run `SerialDuo.exe mcp`. Point any MCP client at the same `SerialDuo.exe` you launched so it shares the service with the desktop window.
+**MCPB on Windows x64.** In a client that supports MCPB, install the 2.2 bundle `serialduo-mcp-win32.mcpb`. It includes `SerialDuo.exe`, so you can skip desktop installation and path selection. The service can keep running after an MCP session ends. See [how to stop it](#exit-and-update).
 
-Claude Code:
+For manual setup, configure your client to run `SerialDuo.exe mcp` over stdio. In Claude Code, run the following command.
 
 ```powershell
 claude mcp add serialduo -- C:\Tools\SerialDuo\SerialDuo.exe mcp
 ```
 
-Cursor (`~/.cursor/mcp.json`) and Claude Desktop (`claude_desktop_config.json`):
+For Cursor, edit `~/.cursor/mcp.json`. For Claude Desktop, edit `claude_desktop_config.json`.
 
 ```json
 {
@@ -188,25 +190,40 @@ Each capture is limited to 128 MiB. Capture files can take up to 512 MiB per por
 | Stop or restart the service | Disconnect all ports and cancel pending reconnects. Open **…** in the lower left and choose **Stop service** (停止后台) or **Restart service** (重启后台服务). |
 | Quit immediately | Right-click the tray icon and choose **Quit** (退出). This closes the window and service without confirmation, disconnects every port and Telnet client, and cancels queued writes. An active write may stop partway through. |
 
-Before upgrading, stop the service and exit MCP sessions that use SerialDuo. Replace the executable in the original folder to keep your settings. Extracting into a new folder leaves the old settings and logs behind. Update shortcuts and MCP configurations to point to the same executable so two services don’t try to manage the same device.
+**Using only MCPB?** The `stop` command fails if any ports are open. Check `open` in the `list_ports` response and close each port with `close_port` once everyone has finished. End your MCP sessions, then stop the service from PowerShell.
+
+```powershell
+& "$env:LOCALAPPDATA\SerialDuo\runtime\SerialDuo-service.exe" stop
+```
+
+**Upgrading from 2.1.x.** Stop each old service from its original folder before replacing the executable. Exit old MCP sessions and update their launch paths. Version 2.2 cannot detect a 2.1.x service running from a different folder. It does not migrate settings or logs. Note any custom log folder and rotation preferences before opening the new version and reapply them after upgrading.
+
+**Mixing versions from 2.2 onward.** When versions differ but the internal service protocol is compatible, SerialDuo reuses the running service. The desktop app shows a warning and `list_ports` returns `version_warning`. An incompatible protocol blocks the connection. Use the original version to stop the service manually, then start the new version. A version mismatch never triggers an automatic upgrade or restart.
 
 ## Logs and settings
 
-Open **…** in the lower left and choose **Open log folder** (打开日志目录). The default paths below are relative to the executable.
+Open **…** in the lower left and choose **Open log folder** (打开日志目录). Starting with 2.2, all copies under the same Windows account share the following paths under `%LOCALAPPDATA%\SerialDuo`.
 
 | Path | Contents |
 | --- | --- |
-| `config/settings.json` | Default port settings, window preferences, and logging options |
-| `config/ports.json` | Per-port settings, aliases, pinned ports, and offline visibility |
-| `config/commands.json` | Three saved command slots |
+| `config/logging.json` | Log folder (defaults to `logs/`) and daily rotation |
 | `logs/COMx/events.jsonl` | Port events. `rx` records incoming data. `tx` records a write attempt and its source. A failed write adds a `tx_error` event. |
 | `logs/COMx/previous.jsonl` | The previous day with recorded events, when daily rotation is enabled |
 | `logs/COMx/captures/*.log` | Raw bytes saved by individual MCP captures |
-| `runtime/` | Service connection details, error logs, and WebView2 data, including where each view was cleared |
+| `runtime/` | Service lock, connection credentials, `SerialDuo-service.exe`, `serve-error.log` and `gui-error.log` |
+
+Each desktop copy keeps these files next to its own executable.
+
+| Path | Contents |
+| --- | --- |
+| `config/settings.json` | Default port settings and window preferences |
+| `config/ports.json` | Per-port settings, aliases, pinned ports, and offline visibility |
+| `config/commands.json` | Three saved command slots |
+| `runtime/webview/` | WebView2 data, including where each view was cleared |
 
 When the next event would take a log over 8 MiB, SerialDuo keeps about 7 MiB of the most recent complete records and appends the new event. Restart the service after changing the log directory or rotation settings. Existing logs stay in their original location.
 
-The management interface and Telnet endpoints listen only on the loopback address. **Keep Telnet ports local and the working folder private.** Settings, logs, and echoed input can contain credentials. Base64 provides no encryption. Keep passwords out of saved commands. Distribute only the installer or ZIP created by the build script.
+The management interface and Telnet endpoints listen only on the loopback address. **Keep Telnet ports local and both folders private.** Settings, logs, and echoed input can contain credentials. Base64 provides no encryption. Keep passwords out of saved commands. Distribute only packages created by the build scripts.
 
 ## FAQ
 
@@ -216,7 +233,7 @@ If the device echoes input, you’ll usually see the command in the terminal. Wh
 
 **Why are several SerialDuo.exe processes still running after I close the window?**
 
-Each `SerialDuo.exe mcp` process handles a separate standard input/output session. Sessions launched from the same folder can share one `serve` process. Initializing MCP and listing tools do not start the service. Calling a tool starts it on demand. Exiting from the tray stops the current service, but the MCP host can keep its sessions alive. Ending an MCP session also leaves open ports connected. Check `open` in the `list_ports` response to see which ports the service holds.
+Each `SerialDuo.exe mcp` process handles a separate stdio session. They share one `SerialDuo-service.exe` process. Initializing MCP and listing tools do not start the service. Calling a tool starts it on demand. Quitting from the tray stops the service, but the MCP host can keep its sessions alive. Ending an MCP session leaves open ports connected. Check `open` in the `list_ports` response to see which ports the service holds.
 
 **Why does an export contain more lines than the History tab?**
 
@@ -224,7 +241,7 @@ The window shows at most the latest 200 lines. History queries return up to 4,09
 
 **What if the service won’t start?**
 
-Make sure you can write to the program folder and check `runtime/serve-error.log`. For problems opening or closing the window, also check `runtime/gui-error.log`. Remove sensitive information before sharing error reports.
+Check that `%LOCALAPPDATA%\SerialDuo\runtime` is writable and look for `serve-error.log` there. For window issues, also check `gui-error.log` in that folder and make sure the desktop app can write to its own folder. Remove sensitive information before sharing error reports.
 
 ## Build from source
 

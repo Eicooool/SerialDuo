@@ -4,7 +4,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -16,7 +16,49 @@ use std::{
 use uuid::Uuid;
 
 type Channel = BufReader<TcpStream>;
+const PROTOCOL: u32 = 1;
 const MAX_FRAME: u64 = 2 * 1024 * 1024;
+
+fn check_version(peer: &Value) -> Result<Option<String>> {
+    let version = peer["version"].as_str().unwrap_or("unknown");
+    if peer["protocol"] != PROTOCOL || version.is_empty() || !peer["version"].is_string() {
+        return Err(format!(
+            "后台协议不兼容（本机 {VERSION}，对端 {version}）。请用原版本停止后台后重试。Incompatible service protocol. Stop the service with its original version."
+        ));
+    }
+    Ok((version != VERSION).then(|| format!(
+        "客户端 {VERSION} 与后台 {version} 版本不同，协议兼容。Client {VERSION} and service {version} use the same protocol."
+    )))
+}
+
+fn try_lock(path: &Path) -> Result<Option<fs::File>> {
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(err)?;
+    match fs2::FileExt::try_lock_exclusive(&file) {
+        Ok(()) => Ok(Some(file)),
+        Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Ok(None),
+        Err(e) => Err(err(e)),
+    }
+}
+
+fn startup_lock(runtime: &Path) -> Result<fs::File> {
+    let path = runtime.join("start.lock");
+    let start = Instant::now();
+    loop {
+        if let Some(file) = try_lock(&path)? {
+            return Ok(file);
+        }
+        if start.elapsed() >= Duration::from_secs(8) {
+            return Err("等待后台启动或停止超时".into());
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn receive(reader: &mut impl BufRead) -> Result<Value> {
     let mut buf = Vec::new();
     reader
@@ -87,6 +129,9 @@ impl Server {
         if hello["secret"] != self.endpoint["secret"] {
             return Err("无效的后台凭据".into());
         }
+        if let Err(message) = check_version(&hello) {
+            return send(&mut channel, json!({"error":message}));
+        }
         let role = hello["role"].as_str().ok_or("缺少客户端类型")?;
         let _gui;
         let owner = match role {
@@ -102,7 +147,8 @@ impl Server {
         let session = (|| {
             send(
                 &mut channel,
-                json!({"owner":owner,"instance_id":self.endpoint["instance_id"],"execute_capture":true}),
+                json!({"owner":owner,"instance_id":self.endpoint["instance_id"],"execute_capture":true,
+                       "version":VERSION,"protocol":PROTOCOL}),
             )?;
             loop {
                 let request = receive(&mut channel)?;
@@ -134,23 +180,18 @@ impl Server {
 }
 
 pub fn serve() -> Result<()> {
-    let root = config::home()?;
+    let root = config::user_home()?;
     let runtime = root.join("runtime");
     fs::create_dir_all(&runtime).map_err(err)?;
-    let lock = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(runtime.join("service.lock"))
-        .map_err(err)?;
-    fs2::FileExt::try_lock_exclusive(&lock).map_err(|_| "该目录的后台已在运行")?;
-    let prefs = config::read(&root)?;
-    let dir = config::log_dir(&root, &prefs);
+    let _lock = try_lock(&runtime.join("service.lock"))?.ok_or("当前用户的后台已在运行")?;
+    let (dir, daily) = config::logging(&root)?;
     fs::create_dir_all(&dir).map_err(err)?;
-    let daily = prefs["daily"] == true;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(err)?;
     listener.set_nonblocking(true).map_err(err)?;
-    let endpoint = json!({"instance_id":Uuid::new_v4().to_string(),"port":listener.local_addr().map_err(err)?.port(),"secret":Uuid::new_v4().to_string()});
+    let endpoint = json!({
+        "instance_id":Uuid::new_v4().to_string(),"port":listener.local_addr().map_err(err)?.port(),
+        "secret":Uuid::new_v4().to_string(),"version":VERSION,"protocol":PROTOCOL
+    });
     let path = runtime.join("service.json");
     config::write_file(&path, &serde_json::to_vec(&endpoint).map_err(err)?).map_err(err)?;
     let server = Arc::new(Server {
@@ -199,6 +240,7 @@ pub struct Client {
     role: &'static str,
     socket: Option<Channel>,
     execute_capture: bool,
+    version_warning: Option<String>,
 }
 
 impl Client {
@@ -207,12 +249,16 @@ impl Client {
             role,
             socket: None,
             execute_capture: false,
+            version_warning: None,
         }
     }
-    fn connect(&mut self) -> Result<()> {
-        let bytes =
-            fs::read(config::home()?.join("runtime/service.json")).map_err(|_| "后台未启动")?;
+    fn connect(&mut self, path: &Path) -> Result<()> {
+        let bytes = fs::read(path).map_err(err)?;
         let endpoint: Value = serde_json::from_slice(&bytes).map_err(err)?;
+        check_version(&endpoint)?;
+        if !endpoint["secret"].is_string() || !endpoint["instance_id"].is_string() {
+            return Err("无效的后台连接信息".into());
+        }
         let port = endpoint["port"]
             .as_u64()
             .filter(|p| (1..=65535).contains(p))
@@ -231,12 +277,16 @@ impl Client {
         let mut channel = BufReader::new(stream);
         send(
             &mut channel,
-            json!({"role":self.role,"secret":endpoint["secret"]}),
+            json!({"role":self.role,"secret":endpoint["secret"],"version":VERSION,"protocol":PROTOCOL}),
         )?;
         let response = receive(&mut channel)?;
+        if let Some(message) = response["error"].as_str() {
+            return Err(message.to_owned());
+        }
         if response["instance_id"] != endpoint["instance_id"] || !response["owner"].is_string() {
             return Err("后台身份验证失败".into());
         }
+        self.version_warning = check_version(&response)?;
         channel
             .get_ref()
             .set_read_timeout(Some(Duration::from_secs(140)))
@@ -246,39 +296,73 @@ impl Client {
         Ok(())
     }
     pub fn start(&mut self) -> Result<()> {
-        if self.socket.is_some() || self.connect().is_ok() {
+        self.attach(true)
+    }
+    fn attach(&mut self, start: bool) -> Result<()> {
+        if self.socket.is_some() {
             return Ok(());
         }
-        let mut process = Command::new(std::env::current_exe().map_err(err)?)
+        let runtime = config::user_home()?.join("runtime");
+        fs::create_dir_all(&runtime).map_err(err)?;
+        // 启动锁覆盖从检查后台到子进程公布地址的间隙。
+        let _startup = startup_lock(&runtime)?;
+        let path = runtime.join("service.json");
+        let Some(lock) = try_lock(&runtime.join("service.lock"))? else {
+            return self.connect(&path);
+        };
+        if !start {
+            return Err("后台未启动".into());
+        }
+        if path.try_exists().map_err(err)? {
+            fs::remove_file(&path).map_err(err)?;
+        }
+        // 扩展宿主可在 MCP 会话结束后替换整个包，后台不能占用包内文件或目录。
+        let executable = runtime.join("SerialDuo-service.exe");
+        let source = std::env::current_exe().map_err(err)?;
+        if source != executable {
+            let bytes = fs::read(source).map_err(err)?;
+            // Windows 在旧进程退出期间可能仍占用映像。相同文件可以直接再次启动。
+            if fs::read(&executable).ok().as_ref() != Some(&bytes) {
+                config::write_file(&executable, &bytes).map_err(err)?;
+            }
+        }
+        drop(lock);
+        let mut process = Command::new(executable)
+            .current_dir(&runtime)
             .arg("serve")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .map_err(err)?;
-        let start = Instant::now();
+        let started = Instant::now();
         loop {
             thread::sleep(Duration::from_millis(50));
-            if self.connect().is_ok() {
-                return Ok(());
+            if path.try_exists().map_err(err)? {
+                return self.connect(&path);
             }
-            if start.elapsed() > Duration::from_secs(5)
-                || (start.elapsed() > Duration::from_millis(500)
-                    && process.try_wait().map_err(err)?.is_some())
+            if started.elapsed() > Duration::from_secs(5)
+                || process.try_wait().map_err(err)?.is_some()
             {
-                return Err("无法启动后台，请检查目录写入权限和 runtime/serve-error.log".into());
+                return Err(format!(
+                    "无法启动后台，请检查 {}",
+                    runtime.join("serve-error.log").display()
+                ));
             }
         }
     }
     pub fn stop(&mut self, force: bool) -> Result<()> {
-        let path = config::home()?.join("runtime/service.json");
-        if force && !path.exists() {
+        let runtime = config::user_home()?.join("runtime");
+        if force && !runtime.join("service.json").try_exists().map_err(err)? {
             return Ok(());
         }
+        self.attach(false)?;
+        // 阻止另一个副本在收到停止确认后、旧后台释放锁前重新启动。
+        let _startup = startup_lock(&runtime)?;
         self.call("stop", json!({"force":force}))?;
         self.socket = None;
         for _ in 0..100 {
-            if !path.exists() {
+            if try_lock(&runtime.join("service.lock"))?.is_some() {
                 return Ok(());
             }
             thread::sleep(Duration::from_millis(30));
@@ -286,9 +370,7 @@ impl Client {
         Err("等待后台停止超时".into())
     }
     pub fn call(&mut self, op: &str, args: Value) -> Result<Value> {
-        if self.socket.is_none() {
-            self.connect()?;
-        }
+        self.attach(false)?;
         if op == "execute" && args["capture"] == true && !self.execute_capture {
             return Err("请先重启后台以支持长日志采集，指令未发送".into());
         }
@@ -300,7 +382,13 @@ impl Client {
         if let Some(message) = response["error"].as_str() {
             return Err(message.to_owned());
         }
-        response.get("ok").cloned().ok_or("无效的后台响应".into())
+        let mut data = response.get("ok").cloned().ok_or("无效的后台响应")?;
+        if let Some(message) = &self.version_warning {
+            if data.is_object() && (self.role != "gui" || op == "list_ports") {
+                data["version_warning"] = json!(message);
+            }
+        }
+        Ok(data)
     }
 }
 
@@ -309,4 +397,24 @@ fn frame_limit_and_incomplete_requests() {
     assert!(receive(&mut &b"{}"[..]).is_err());
     assert_eq!(receive(&mut &b"{}\n"[..]).unwrap(), json!({}));
     assert!(receive(&mut &vec![b'x'; MAX_FRAME as usize][..]).is_err());
+}
+
+#[test]
+fn service_protocol_is_independent_of_release_version() {
+    assert_eq!(
+        check_version(&json!({"protocol":PROTOCOL,"version":VERSION})).unwrap(),
+        None
+    );
+    let other = format!("{VERSION}-test");
+    let warning = check_version(&json!({"protocol":PROTOCOL,"version":other}))
+        .unwrap()
+        .unwrap();
+    assert!(warning.contains(&other) && warning.contains(VERSION));
+    for peer in [
+        json!({}),
+        json!({"version":"2.1.1"}),
+        json!({"version":VERSION,"protocol":PROTOCOL+1}),
+    ] {
+        assert!(check_version(&peer).unwrap_err().contains("协议不兼容"));
+    }
 }

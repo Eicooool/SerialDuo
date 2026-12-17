@@ -11,7 +11,9 @@ npm ci
 npm run tauri dev
 ```
 
-Tauri 会启动 Vite，开发地址为 `127.0.0.1:1420`。如需验证串口、剪贴板或系统对话框，请在 Tauri 窗口操作。单独运行 `npm run dev` 只启动前端服务。开发窗口和便携版都使用单实例机制，调试前先确认已有窗口和采集任务可以结束。
+Tauri 会启动 Vite，开发地址为 `127.0.0.1:1420`。如需验证串口、剪贴板或系统对话框，请在 Tauri 窗口操作。单独运行 `npm run dev` 只启动前端服务。
+
+从 2.2 起，同一 Windows 账户下的开发版、安装版、便携版和 MCPB 共用一个后台。再次启动桌面程序会唤起已有窗口。调试前先确认已有窗口和采集任务可以结束。后台、日志及日志选项位于 `%LOCALAPPDATA%\SerialDuo`，窗口偏好、串口配置、快捷指令和 WebView2 数据留在程序目录。详见[日志与配置](../README.zh-CN.md#日志与配置)。
 
 | 修改内容 | 从这里开始 |
 | --- | --- |
@@ -34,7 +36,7 @@ cargo test --locked --release --features custom-protocol --manifest-path src-tau
 
 - 前端单元测试覆盖日志解码、清屏游标、发送格式、终端跟随、串口排序与筛选、断开限制和重连判断。构建还会执行 TypeScript 类型检查。
 - Rust 测试使用内存串口、回环 Telnet 和临时目录，覆盖读写、独占、采集、配置和历史日志。
-- 便携版集成测试需要先生成可执行文件。它会把程序复制到临时目录，启动两个 MCP 会话，检查后台复用、工具参数和初始串口状态。完整执行顺序见 [Windows 测试工作流](../.github/workflows/test.yml)。
+- [便携版集成测试](../tests/portable.test.mjs) 需要先运行 `npm run portable`。测试为所有子进程指定同一个临时 `LOCALAPPDATA`，避免连接或停止日常使用的后台。测试将程序复制到两个目录，模拟便携版和 MCPB 并发启动，核对 `instance_id`、工具参数、初始串口状态和共享历史，再检查残留连接文件与后台重启。完整执行顺序见 [Windows 测试工作流](../.github/workflows/test.yml)。
 
 ### 界面与设备检查
 
@@ -48,14 +50,16 @@ cargo test --locked --release --features custom-protocol --manifest-path src-tau
 | 搜索与菜单 | 搜索和换行符菜单再次单击应收起。关闭历史搜索后应恢复最近记录，保留清屏时间限制。 |
 | 切换历史记录 | 在有日志的串口上切换实时和历史标签。查询立即发出，300 毫秒内返回时不显示“正在查找…”和占位图标。慢查询会显示提示，完成后显示结果。 |
 | 查询期间切换或清屏 | 在查询结束前切换串口或按 `Ctrl+L`。旧请求的结果和定时提示都不能覆盖新界面。确认导出仍可读取清屏前保留的接收记录。 |
+| 跨目录启动 | 从不同目录依次启动桌面程序，确认只有一个窗口。分别测试桌面版先启动和 MCPB 先启动两种顺序，核对 `list_ports` 中的串口状态与日志目录，并用 `search_history` 查找窗口收到的记录。 |
+| 版本差异 | 内部协议兼容时应提示版本差异并复用后台。不兼容时应报错，原后台继续运行。确认串口均已关闭，用原版本手动停止后台，再启动新版。 |
 | 多客户端共享 | 在测试设备上连接桌面窗口和本机 Telnet。分配写入独占后，其他客户端应能继续读取，写入应被拒绝，解锁后不补发。 |
 | 真机连接 | 用已确认型号和串口参数的测试设备核实波特率、DTR/RTS、热插拔和自动重连。更换设备前先关闭重连。 |
 
 记录验证结果时分开说明自动化测试、模拟界面和真机检查。硬件驱动和控制线行为需要实机验证。
 
-## 构建安装包和便携版
+## 构建安装包、便携版和 MCPB
 
-打包前核对 [package.json](../package.json)、[Cargo.toml](../src-tauri/Cargo.toml) 和 [tauri.conf.json](../src-tauri/tauri.conf.json) 的版本，检查窗口标题和两个锁文件是否同步。
+打包前核对 [package.json](../package.json)、[Cargo.toml](../src-tauri/Cargo.toml)、[tauri.conf.json](../src-tauri/tauri.conf.json) 和 [MCPB 清单](../packaging/mcpb/manifest.json) 的版本，检查窗口标题和两个锁文件是否同步。
 
 ### Windows 安装包
 
@@ -76,4 +80,14 @@ node --test tests/portable.test.mjs
 
 用 `portable/SerialDuo/SerialDuo.exe` 或根目录的 `SerialDuo.cmd` 启动。需要桌面和开始菜单入口时运行 [shortcut.ps1](../scripts/shortcut.ps1)。
 
-只分发 `portable/SerialDuo-<版本>-windows-x64.zip`。确认压缩包仅含 `SerialDuo.exe`、`README.md` 和 `LICENSE`。运行目录可能包含本机配置、命令、后台凭据和串口日志，不可直接打包。
+便携版只分发 `portable/SerialDuo-<版本>-windows-x64.zip`。确认压缩包仅含 `SerialDuo.exe`、`README.md` 和 `LICENSE`。程序目录和用户数据目录可能包含配置、命令、后台凭据和串口日志，不可直接打包。
+
+### MCPB
+
+完成 `npm run portable` 后，在仓库根目录运行[打包脚本](../scripts/mcpb.ps1)。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/mcpb.ps1
+```
+
+脚本核对版本，并逐个校验包内的 `manifest.json`、`LICENSE` 和 `server/SerialDuo.exe`。2.2.0 的产物为 `build/2.2.0/serialduo-mcp-win32.mcpb`，脚本会输出 SHA-256。安装验证时，确认客户端无需选择程序路径，调用 `list_ports` 即可连接后台。退出 MCP 会话后后台可能仍在运行，按[退出与更新](../README.zh-CN.md#退出与更新)手动停止。

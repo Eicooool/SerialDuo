@@ -39,7 +39,9 @@ SerialDuo 是面向嵌入式开发的 **Windows x64 串口工具**，提供安�
 
 ### 接入 Codex
 
-在 Codex 的 `config.toml` 中加入以下配置。将 `command` 换成刚才启动的 `SerialDuo.exe` 的绝对路径，再重启对应的 MCP 会话。桌面窗口和 Codex 要使用同一份程序，才能共用后台。
+从 2.2 起，同一 Windows 账户下，一个桌面窗口和多个 MCP 会话共用一个后台。程序可以放在不同目录，[版本不同但协议兼容](#退出与更新)时也能共用。
+
+在 Codex 的 `config.toml` 中加入以下配置。将 `command` 换成 `SerialDuo.exe` 的绝对路径，再重启对应的 MCP 会话。
 
 ```toml
 [mcp_servers.serialduo]
@@ -49,15 +51,15 @@ args = ["mcp"]
 
 ### 接入其他 MCP 客户端
 
-SerialDuo 是标准的 stdio MCP 服务器，运行 `SerialDuo.exe mcp` 即可。任何 MCP 客户端都指向你已启动的那份 `SerialDuo.exe`，才能与桌面窗口共用后台。
+**通过 MCPB 安装。** 在 Windows x64 上，支持 MCPB 的客户端可直接安装 2.2 版 `serialduo-mcp-win32.mcpb`。包内自带 `SerialDuo.exe`，无需预装桌面版或选择程序路径。退出 MCP 会话后，后台仍可能运行，参见[停止方法](#退出与更新)。
 
-Claude Code：
+手动配置时，让客户端通过 stdio 运行 `SerialDuo.exe mcp`。在 Claude Code 中执行以下命令。
 
 ```powershell
 claude mcp add serialduo -- C:\Tools\SerialDuo\SerialDuo.exe mcp
 ```
 
-Cursor（`~/.cursor/mcp.json`）和 Claude Desktop（`claude_desktop_config.json`）：
+Cursor 用户编辑 `~/.cursor/mcp.json`，Claude Desktop 用户编辑 `claude_desktop_config.json`。
 
 ```json
 {
@@ -181,25 +183,40 @@ Codex    ── MCP ────┘
 | 正常停止或重启后台 | 断开所有串口并取消重连，在左下角 **…** 选择 **停止后台** 或 **重启后台服务**。 |
 | 立即退出 | 右键托盘图标选择 **退出**。无需确认，窗口和后台会退出，所有串口及 Telnet 连接都会断开，排队写入会取消，正在发送的内容可能只写入一部分。 |
 
-升级前请停止后台并退出使用该程序的 MCP 会话。将新版程序放回原目录可沿用已有配置。解压到新目录时，程序不会自动迁移旧配置和日志。从旧版升级时，请同步更新快捷方式和 MCP 配置中的程序路径，避免两个后台分别管理同一设备。
+**只安装了 MCPB 时如何停止后台？** 如果还有串口打开，`stop` 会报错。先查看 `list_ports` 返回的 `open`，确认各方都已用完，再用 `close_port` 逐一关闭。退出 MCP 会话后，在 PowerShell 中运行以下命令。
+
+```powershell
+& "$env:LOCALAPPDATA\SerialDuo\runtime\SerialDuo-service.exe" stop
+```
+
+**从 2.1.x 升级。** 替换程序前，先在每个原目录用旧版程序停止后台，退出旧版 MCP 会话并更新启动路径。2.2 无法自动检测其他目录的 2.1.x 后台，也不会自动迁移旧配置或日志。若要沿用自定义日志目录和按天轮转选项，请在首次打开新版前记下这些设置，升级后重新选择。
+
+**从 2.2 起混用不同版本。** 若内部通信协议兼容，程序会复用正在运行的后台。桌面窗口会提示版本差异，`list_ports` 会返回 `version_warning`。若协议不兼容，连接会报错。请用原版本手动停止后台，再启动新版。程序不会因版本差异强制升级或自动重启后台。
 
 ## 日志与配置
 
-通过左下角 **… → 打开日志目录** 查看当前日志。下表列出相对于程序目录的默认路径。
+通过左下角 **… → 打开日志目录** 查看当前日志。从 2.2 起，同一 Windows 账户下的所有副本共享以下数据，路径均相对于 `%LOCALAPPDATA%\SerialDuo`。
 
 | 路径 | 内容 |
 | --- | --- |
-| `config/settings.json` | 默认串口参数、窗口偏好和日志选项 |
-| `config/ports.json` | 各串口的配置、别名、置顶和离线保留设置 |
-| `config/commands.json` | 三个快捷指令槽 |
+| `config/logging.json` | 日志目录（默认为 `logs/`）和按天轮转选项 |
 | `logs/COMx/events.jsonl` | 当前串口的收发事件。`rx` 表示接收，`tx` 记录写入尝试和来源，写入失败时另记 `tx_error` |
 | `logs/COMx/previous.jsonl` | 启用按天轮转时保留的上一个记录日 |
 | `logs/COMx/captures/*.log` | MCP 按次保存的原始接收字节 |
-| `runtime/` | 后台连接信息、错误记录和 WebView2 数据，包括清屏位置 |
+| `runtime/` | 后台锁、连接凭据、后台副本 `SerialDuo-service.exe`、错误日志 `serve-error.log` 和 `gui-error.log` |
+
+每份桌面程序仍在自己的程序目录中保存以下数据。
+
+| 路径 | 内容 |
+| --- | --- |
+| `config/settings.json` | 默认串口参数和窗口偏好 |
+| `config/ports.json` | 各串口的配置、别名、置顶和离线保留设置 |
+| `config/commands.json` | 三个快捷指令槽 |
+| `runtime/webview/` | WebView2 数据，包括清屏位置 |
 
 单个事件日志写入后将超过 8 MiB 时，程序按完整记录保留最近约 7 MiB，再追加新记录。更改路径或轮转方式后需要重启后台，旧日志不会自动迁移。
 
-后台管理连接和 Telnet 只监听本机回环地址。请勿转发 Telnet 端口或分享运行目录。配置、日志和回显可能包含凭据，Base64 不提供加密。请勿将密码存入快捷指令。分发时使用构建脚本生成的安装包或 ZIP。
+后台管理连接和 Telnet 只监听本机回环地址。请勿转发 Telnet 端口或分享上述两个目录。配置、日志和回显可能包含凭据，Base64 不提供加密。请勿将密码存入快捷指令。分发时只使用构建脚本生成的包。
 
 ## 常见问题
 
@@ -209,7 +226,7 @@ Codex    ── MCP ────┘
 
 **为什么退出窗口后还有多个 SerialDuo.exe 进程？**
 
-每个 `SerialDuo.exe mcp` 进程对应一个独立的标准输入输出会话。多个会话可共用同一目录的 `serve` 后台。仅初始化或列出工具不会启动后台，实际调用工具时可按需启动。托盘退出会停止当前后台，MCP 宿主仍可保留会话。反过来，结束 MCP 会话也不会自动关闭已打开的串口。要确认设备占用情况，请检查 `list_ports` 返回的 `open`。
+每个 `SerialDuo.exe mcp` 进程对应一个独立的标准输入输出会话。多个会话共用一个 `SerialDuo-service.exe` 后台。仅初始化或列出工具不会启动后台，实际调用工具时可按需启动。托盘退出会停止当前后台，MCP 宿主仍可保留会话。结束 MCP 会话也不会自动关闭已打开的串口。要确认设备占用情况，请检查 `list_ports` 返回的 `open`。
 
 **为什么历史记录比导出内容少？**
 
@@ -217,7 +234,7 @@ Codex    ── MCP ────┘
 
 **后台无法启动怎么办？**
 
-确认程序目录可写，检查 `runtime/serve-error.log`。窗口启动或退出异常时也可检查 `runtime/gui-error.log`。分享错误信息前请先移除敏感内容。
+确认 `%LOCALAPPDATA%\SerialDuo\runtime` 可写，检查其中的 `serve-error.log`。窗口启动或退出异常时，再检查同一目录中的 `gui-error.log`，并确保桌面程序所在目录可写。分享错误信息前请先移除敏感内容。
 
 ## 源码与许可
 
