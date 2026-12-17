@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.1.1 — 2026-12-17
+
+- On first launch, the portable app uses Simplified Chinese when it is the Windows display language and English otherwise. It remembers that choice.
+- Setup uses the language selected during installation. Reinstalling or upgrading keeps saved language preferences.
+
 ## 2.1.0 — 2026-12-16
 
 First public release. (Earlier 1.x–2.0 versions were internal builds, which is why the public history starts at 2.1.0.)

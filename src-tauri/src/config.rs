@@ -5,6 +5,8 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
+#[cfg(windows)]
+use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
 
 pub fn home() -> Result<PathBuf> {
     let root = std::env::current_exe().map_err(err)?;
@@ -50,6 +52,13 @@ fn supported_ui_choice(key: &str, value: &Value) -> bool {
     }
 }
 
+fn initial_language(ui_language: u16) -> &'static str {
+    match ui_language {
+        0x0004 | 0x0804 | 0x1004 => "zh-CN", // zh-Hans, zh-CN, zh-SG
+        _ => "en",
+    }
+}
+
 pub fn read(dir: &Path) -> Result<Value> {
     let mut prefs: Value = serde_json::from_str(DEFAULTS).unwrap();
     for file in ["settings.json", "ports.json", "commands.json"] {
@@ -67,7 +76,15 @@ pub fn read(dir: &Path) -> Result<Value> {
                     }
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if file == "settings.json" {
+                    #[cfg(windows)]
+                    let id = unsafe { GetUserDefaultUILanguage() };
+                    #[cfg(not(windows))]
+                    let id = 0;
+                    prefs["language"] = json!(initial_language(id));
+                }
+            }
             Err(e) => return Err(err(e)),
         }
     }
@@ -155,6 +172,35 @@ pub fn save(root: &Path, prefs: &Value) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn first_run_language_and_saved_choices() {
+    for id in [0x0004, 0x0804, 0x1004] {
+        assert_eq!(initial_language(id), "zh-CN");
+    }
+    for id in [0x0404, 0x0c04, 0x1404, 0x0409, 0x0411, 0] {
+        assert_eq!(initial_language(id), "en");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join("config/settings.json");
+    #[cfg(windows)]
+    assert_eq!(
+        read(root).unwrap()["language"],
+        initial_language(unsafe { GetUserDefaultUILanguage() })
+    );
+    for (language, seed) in [
+        ("zh-CN", include_str!("../installer/chinese.json")),
+        ("en", include_str!("../installer/english.json")),
+    ] {
+        write_file(&path, seed.as_bytes()).unwrap();
+        let prefs = read(root).unwrap();
+        assert_eq!(prefs["language"], language);
+        save(root, &prefs).unwrap();
+        assert_eq!(read(root).unwrap()["language"], language);
+    }
 }
 
 #[test]

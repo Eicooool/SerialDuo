@@ -61,9 +61,11 @@ cargo test --locked --release --features custom-protocol --manifest-path src-tau
 
 运行 `npm run setup` 生成 `src-tauri/target/release/bundle/nsis/SerialDuo_<版本>_x64-setup.exe`。首次打包需要联网下载 NSIS 工具。安装包使用当前用户目录，目标电脑缺少 WebView2 时需要联网下载运行时。打包不会改写便携版目录。
 
-交互安装时分别选择中文和英文，核对欢迎页及新目录首次启动的界面语言。应用默认使用中文，[安装脚本](../src-tauri/installer/hooks.nsh) 仅在选择英语且设置文件不存在时写入英文偏好。在原目录重装时，验证已有的 `config/settings.json` 保持不变。
+交互安装时分别选择中文和英文，核对欢迎页及新目录首次启动的界面语言。[安装脚本](../src-tauri/installer/hooks.nsh) 仅在设置文件不存在时写入所选语言。在原目录重装时，验证已有的 `config/settings.json` 保持不变。
 
 ### 便携版
+
+在新目录首次启动时，Windows 显示语言为简体中文的用户应看到中文，其他用户应看到英语。手动切换语言并保存，重启后应保留选择。
 
 [打包脚本](../scripts/portable.ps1) 会更新 `portable/SerialDuo/` 下的程序、README 和许可证，并重新生成同版本 ZIP。先确认串口任务已结束，停止后台，退出使用该程序的窗口和 MCP 会话。
 

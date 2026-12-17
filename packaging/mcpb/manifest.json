@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "serialduo",
   "display_name": "SerialDuo",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "Share one Windows COM port between your terminal, Telnet clients and AI assistants over MCP.",
   "long_description": "SerialDuo opens a Windows COM port once in a local service and shares it between the desktop terminal, local Telnet clients such as WindTerm, and AI assistants over MCP. Each session reads at its own pace, saved history stays searchable after disconnect, and write access can be handed off exclusively to one session.\n\nInstall SerialDuo first from the GitHub release, then pick the same SerialDuo.exe you launch for the desktop window so the MCP session shares its service.",
   "author": { "name": "Eicooool", "url": "https://github.com/Eicooool" },

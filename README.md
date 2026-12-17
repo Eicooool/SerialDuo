@@ -28,7 +28,9 @@ Run `SerialDuo_<version>_x64-setup.exe` and choose **English** or **中文(简�
 
 > The installer is not code-signed yet, so Windows SmartScreen may warn on first run. Choose **More info → Run anyway**.
 
-For the portable version, extract the ZIP to a writable local folder and make sure the WebView2 Runtime is installed. If you have the source, [build either package](#build-from-source).
+For the portable version, extract the ZIP to a writable local folder and make sure the WebView2 Runtime is installed. On first launch, SerialDuo uses Simplified Chinese if that is your Windows display language. Otherwise it uses English. It saves this choice in the portable folder.
+
+If you have the source, [build either package](#build-from-source).
 
 ### Connect your board
 
@@ -36,7 +38,7 @@ For the portable version, extract the ZIP to a writable local folder and make su
 2. Press `Ctrl+K` to search by COM port, hardware description, or alias. Select your device. If another terminal already has that COM port open, disconnect it first. You can [reconnect through Telnet](#connect-windterm) once SerialDuo opens the port.
 3. **Opening a port or toggling DTR or RTS can reset the board.** Check the device, baud rate, and [other port settings](#port-settings-and-reconnection). Click **Connect** (连接串口) and watch the **Live** (实时输出) tab.
 
-**Prefer English in the app?** Press `Ctrl+,` to open settings, select **English** under **界面语言 / Language**, and click **Save** (保存). If your build has no language selector, use the Chinese labels in parentheses.
+**Change the app language** by pressing `Ctrl+,`, choosing **English** or **简体中文** under **Language** (界面语言), and clicking **Save** (保存).
 
 ### Set up Codex
 
@@ -116,7 +118,7 @@ On startup, SerialDuo lists ports without opening them. Launching it again bring
 
 Saved port settings take precedence in the desktop app. Press `Ctrl+,` to open **Settings** (全局设置).
 
-Choose **Language** (Simplified Chinese or English) and **Theme** (Light, Dark, or System), then click **Save**. System follows Windows as it switches between light and dark. The default theme is Light. The portable app starts in Simplified Chinese. Changing these options keeps active connections and terminal encoding intact.
+Choose **Language** (Simplified Chinese or English) and **Theme** (Light, Dark, or System), then click **Save**. System follows Windows as it switches between light and dark. The default theme is Light. Changing these options keeps active connections and terminal encoding intact.
 
 Automatic reconnection only applies to ports this window opened and then lost unexpectedly. SerialDuo cancels a reconnect attempt if a known hardware ID changes. Different devices can report the same ID, so turn off automatic reconnection before swapping boards.
 
