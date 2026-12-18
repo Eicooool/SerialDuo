@@ -14,6 +14,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+pub(crate) use device::inventory;
 pub(crate) use port::decode;
 use port::Port;
 

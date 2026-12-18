@@ -366,6 +366,7 @@ pub fn search(root: &Path, args: &Value) -> Result<Value> {
     }
 }
 
+#[cfg(any(feature = "desktop", test))]
 pub fn export(root: &Path, port: &str, encoding: &str, path: &Path) -> Result<()> {
     if !path.is_absolute()
         || !matches!(

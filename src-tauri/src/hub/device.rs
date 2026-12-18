@@ -2,7 +2,7 @@ use super::{Config, Device, Result};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-pub(super) fn inventory() -> Result<Vec<Value>> {
+pub(crate) fn inventory() -> Result<Vec<Value>> {
     use serialport::SerialPortType;
     let mut rows = Vec::new();
     for info in serialport::available_ports().map_err(|e| e.to_string())? {

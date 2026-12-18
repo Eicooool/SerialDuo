@@ -46,6 +46,7 @@ fn try_lock(path: &Path) -> Result<Option<fs::File>> {
 }
 
 fn startup_lock(runtime: &Path) -> Result<fs::File> {
+    fs::create_dir_all(runtime).map_err(err)?;
     let path = runtime.join("start.lock");
     let start = Instant::now();
     loop {
@@ -294,22 +295,23 @@ impl Client {
         Ok(())
     }
     pub fn start(&mut self) -> Result<()> {
-        self.attach(true)
+        self.attach(true).map(|_| ())
     }
-    fn attach(&mut self, start: bool) -> Result<()> {
+    // Only a free service lock proves the service is stopped. Connection failures are errors.
+    pub(crate) fn attach(&mut self, start: bool) -> Result<bool> {
         if self.socket.is_some() {
-            return Ok(());
+            return Ok(true);
         }
         let runtime = config::user_home()?.join("runtime");
-        fs::create_dir_all(&runtime).map_err(err)?;
         // 启动锁覆盖从检查后台到子进程公布地址的间隙。
         let _startup = startup_lock(&runtime)?;
         let path = runtime.join("service.json");
         let Some(lock) = try_lock(&runtime.join("service.lock"))? else {
-            return self.connect(&path);
+            self.connect(&path)?;
+            return Ok(true);
         };
         if !start {
-            return Err("后台未启动".into());
+            return Ok(false);
         }
         if path.try_exists().map_err(err)? {
             fs::remove_file(&path).map_err(err)?;
@@ -325,7 +327,29 @@ impl Client {
             }
         }
         drop(lock);
-        let mut process = Command::new(executable)
+        let mut daemon = Command::new(executable);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use windows_sys::Win32::{
+                Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE},
+                System::{Console::*, Threading::CREATE_NO_WINDOW},
+            };
+            // Redirecting stdio alone leaves inherited pipe handles open and callers waiting for EOF.
+            for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                unsafe {
+                    let handle = GetStdHandle(id);
+                    if !handle.is_null()
+                        && handle != INVALID_HANDLE_VALUE
+                        && SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) == 0
+                    {
+                        return Err(err(std::io::Error::last_os_error()));
+                    }
+                }
+            }
+            daemon.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut process = daemon
             .current_dir(&runtime)
             .arg("serve")
             .stdin(Stdio::null())
@@ -337,7 +361,8 @@ impl Client {
         loop {
             thread::sleep(Duration::from_millis(50));
             if path.try_exists().map_err(err)? {
-                return self.connect(&path);
+                self.connect(&path)?;
+                return Ok(true);
             }
             if started.elapsed() > Duration::from_secs(5)
                 || process.try_wait().map_err(err)?.is_some()
@@ -351,16 +376,20 @@ impl Client {
     }
     pub fn stop(&mut self, force: bool) -> Result<()> {
         let runtime = config::user_home()?.join("runtime");
-        if force && !runtime.join("service.json").try_exists().map_err(err)? {
+        // 同一把锁覆盖连接和停止，避免并发 stop 向已退出的后台重复发送。
+        let _startup = startup_lock(&runtime)?;
+        let lock = runtime.join("service.lock");
+        if try_lock(&lock)?.is_some() {
+            self.socket = None;
             return Ok(());
         }
-        self.attach(false)?;
-        // 阻止另一个副本在收到停止确认后、旧后台释放锁前重新启动。
-        let _startup = startup_lock(&runtime)?;
+        if self.socket.is_none() {
+            self.connect(&runtime.join("service.json"))?;
+        }
         self.call("stop", json!({"force":force}))?;
         self.socket = None;
         for _ in 0..100 {
-            if try_lock(&runtime.join("service.lock"))?.is_some() {
+            if try_lock(&lock)?.is_some() {
                 return Ok(());
             }
             thread::sleep(Duration::from_millis(30));
@@ -368,7 +397,9 @@ impl Client {
         Err("等待后台停止超时".into())
     }
     pub fn call(&mut self, op: &str, args: Value) -> Result<Value> {
-        self.attach(false)?;
+        if !self.attach(false)? {
+            return Err("后台未启动".into());
+        }
         if op == "execute" && args["capture"] == true && !self.execute_capture {
             return Err("请先重启后台以支持长日志采集，指令未发送".into());
         }

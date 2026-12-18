@@ -7,6 +7,30 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
 
+function checkTools(tools) {
+  const manifest = JSON.parse(readFileSync('packaging/mcpb/manifest.json', 'utf8'));
+  assert.equal(tools.length, 11);
+  assert.deepEqual(tools.map(t => t.name).sort(), manifest.tools.map(t => t.name).sort());
+  for (const {name, title, description, annotations, inputSchema, outputSchema} of tools) {
+    assert.ok(title.trim() && description.trim(), name);
+    const readOnly = ['list_ports', 'port_status', 'read_output', 'search_history'].includes(name);
+    assert.equal(annotations.readOnlyHint, readOnly, name);
+    if (!readOnly) {
+      assert.equal(annotations.idempotentHint, ['lock_port', 'unlock_port'].includes(name), name);
+      assert.equal(annotations.destructiveHint, true, name);
+    }
+    for (const [key, field] of Object.entries(inputSchema.properties)) {
+      assert.ok(field.description?.trim(), name + '.' + key);
+    }
+    assert.equal(outputSchema.type, 'object', name);
+    assert.ok(outputSchema.required.length && outputSchema.required.every(k => k in outputSchema.properties), name);
+  }
+  const schema = tools.find(tool => tool.name === 'execute').inputSchema;
+  assert.equal(schema.properties.capture.type, 'boolean');
+  assert.equal(schema.properties.capture.default, false);
+  assert.equal(schema.required.includes('capture'), false);
+}
+
 test('portable and bundled MCP clients share one per-user daemon across restarts', {timeout: 25000}, async () => {
   const root = mkdtempSync(join(tmpdir(), 'serialduo-'));
   const env = {...process.env, LOCALAPPDATA: join(root, 'local')};
@@ -30,11 +54,7 @@ test('portable and bundled MCP clients share one per-user daemon across restarts
     const init = await peer('initialize', {protocolVersion:'2025-11-25', capabilities:{}, clientInfo:{name:'test',version:'1'}});
     assert.equal(init.serverInfo.name, 'SerialDuo');
     const {tools} = await peer('tools/list');
-    assert.equal(tools.length, 11);
-    const schema = tools.find(tool => tool.name === 'execute').inputSchema;
-    assert.equal(schema.properties.capture.type, 'boolean');
-    assert.equal(schema.properties.capture.default, false);
-    assert.equal(schema.required.includes('capture'), false);
+    checkTools(tools);
     return peer;
   }
   async function closeSessions() {

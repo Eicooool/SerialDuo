@@ -1,6 +1,6 @@
 {
   "name": "serialduo",
-  "version": "2.2.1",
+  "version": "2.2.2",
   "private": true,
   "type": "module",
   "scripts": {
@@ -9,6 +9,7 @@
     "test": "node --experimental-strip-types --test src/terminal/*.test.mjs src/ui/*.test.mjs",
     "tauri": "tauri",
     "setup": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/portable.ps1 -Setup",
+    "cli": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/portable.ps1 -Cli",
     "portable": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/portable.ps1"
   },
   "dependencies": {

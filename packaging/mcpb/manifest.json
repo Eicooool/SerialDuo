@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "serialduo",
   "display_name": "SerialDuo",
-  "version": "2.2.1",
+  "version": "2.2.2",
   "description": "Share one Windows COM port between your terminal, Telnet clients and AI assistants over MCP.",
   "long_description": "SerialDuo opens a Windows COM port once in a local service and shares it between the desktop terminal, local Telnet clients such as WindTerm, and AI assistants over MCP. Each session reads at its own pace, saved history stays searchable after disconnect, and write access can be handed off exclusively to one session.\n\nThis bundle includes SerialDuo for Windows x64. It starts the service on demand and shares it with compatible copies of SerialDuo running under the same Windows account.",
   "author": { "name": "Eicooool", "url": "https://github.com/Eicooool" },
@@ -19,17 +19,17 @@
     }
   },
   "tools": [
-    { "name": "list_ports", "description": "List serial ports and which ones the service already manages" },
-    { "name": "port_status", "description": "Show a port's settings, connection state and write access" },
-    { "name": "open_port", "description": "Open a serial port with given settings" },
-    { "name": "close_port", "description": "Close a serial port for all sessions" },
-    { "name": "read_output", "description": "Read recent received output" },
+    { "name": "list_ports", "description": "List available Windows COM devices and shared ports without opening hardware" },
+    { "name": "port_status", "description": "Inspect one managed port's connection, settings, clients, write lock and read cursors" },
+    { "name": "open_port", "description": "Open a shared COM port with logging and local Telnet, or reuse matching settings" },
+    { "name": "close_port", "description": "Close an idle COM port for all sessions" },
+    { "name": "read_output", "description": "Read live serial output as text and Base64, using a cursor to resume" },
     { "name": "search_history", "description": "Search saved serial output and page through older matches, even after disconnecting" },
-    { "name": "send", "description": "Send text to the port" },
-    { "name": "send_bytes", "description": "Send raw bytes to the port" },
-    { "name": "execute", "description": "Send a command and capture its response, with long output saved to a file" },
-    { "name": "lock_port", "description": "Take exclusive write access to a port" },
-    { "name": "unlock_port", "description": "Release exclusive write access" }
+    { "name": "send", "description": "Write text once without adding a newline or waiting for a reply" },
+    { "name": "send_bytes", "description": "Decode Base64 and write the exact bytes once to an open port" },
+    { "name": "execute", "description": "Send a command and wait for a literal marker in shared output, optionally saving long captures locally" },
+    { "name": "lock_port", "description": "Reserve writes for this session while others keep reading" },
+    { "name": "unlock_port", "description": "Release this session's write lock and keep the port open for shared use" }
   ],
   "compatibility": { "platforms": ["win32"] }
 }

@@ -20,9 +20,21 @@ Tauri 会启动 Vite，开发地址为 `127.0.0.1:1420`。如需验证串口、�
 | 窗口布局、串口选择、后台状态与重连 | [App.tsx](../src/App.tsx)、[useHub.ts](../src/ui/useHub.ts)、[reconnect.ts](../src/ui/reconnect.ts) |
 | 终端输出、历史搜索、键盘直输和指令发送 | [TerminalPanel.tsx](../src/TerminalPanel.tsx)、[terminal/](../src/terminal/) |
 | 前端调用与 Tauri 命令、托盘行为 | [bridge.ts](../src/bridge.ts)、[desktop.rs](../src-tauri/src/desktop.rs) |
-| 进程入口、后台连接与 MCP 工具参数 | [main.rs](../src-tauri/src/main.rs)、[service.rs](../src-tauri/src/service.rs)、[mcp.rs](../src-tauri/src/mcp.rs) |
+| 进程入口、CLI 命令、后台连接与 MCP 工具定义 | [main.rs](../src-tauri/src/main.rs)、[cli.rs](../src-tauri/src/cli.rs)、[service.rs](../src-tauri/src/service.rs)、[mcp.rs](../src-tauri/src/mcp.rs)、[tools.rs](../src-tauri/src/mcp/tools.rs) |
 | 设备、读写、独占、Telnet 与长输出采集 | [hub.rs](../src-tauri/src/hub.rs)、[hub/](../src-tauri/src/hub/) |
 | 配置、日志容量、历史检索与导出 | [config.rs](../src-tauri/src/config.rs)、[journal.rs](../src-tauri/src/journal.rs) |
+
+## 纯 CLI 构建
+
+Windows x64 上只需 Rust stable MSVC、MSVC C++ 工具链和 Windows SDK。以下命令不需要 Node.js、前端资源或 WebView2。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/portable.ps1 -Cli
+.\portable\serialduo-cli\serialduo-cli.exe --help
+cargo test --locked --release --no-default-features --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml
+```
+
+默认的 `desktop` feature 启用 Tauri 和窗口，`custom-protocol` 同时启用 `desktop`。CLI 打包脚本（也可用 `npm run cli`）关闭默认 feature，显式指定 Windows x64 目标，把 `src-tauri/target/x86_64-pc-windows-msvc/release/SerialDuo.exe` 复制为 `portable/serialduo-cli/serialduo-cli.exe`。这样不会覆盖 NSIS 和 MCPB 使用的 `target/release/SerialDuo.exe`。分发包 `portable/serialduo-cli-<版本>-windows-x64.zip` 只含程序、双语 README 和许可证。
 
 ## 验证
 
@@ -36,6 +48,7 @@ cargo test --locked --release --features custom-protocol --manifest-path src-tau
 
 - 前端单元测试覆盖日志解码、清屏游标、发送格式、终端跟随、串口排序与筛选、断开限制和重连判断。构建还会执行 TypeScript 类型检查。
 - Rust 测试使用内存串口、回环 Telnet 和临时目录，覆盖读写、独占、采集、配置和历史日志。
+- 打包 CLI 并构建桌面版后，运行 `node --test tests/cli.test.mjs`。[CLI 集成测试](../tests/cli.test.mjs) 使用临时 `LOCALAPPDATA`，验证冷查询、重复启停、两个版本轮流启动和复用后台、磁盘日志翻页、MCP 延迟启动及异常连接。只枚举设备，不打开物理串口。
 - [便携版集成测试](../tests/portable.test.mjs) 需要先运行 `npm run portable`。测试为所有子进程指定同一个临时 `LOCALAPPDATA`，避免连接或停止日常使用的后台。测试将程序复制到两个目录，模拟便携版和 MCPB 并发启动，核对 `instance_id`、工具参数、初始串口状态和共享历史，再检查残留连接文件与后台重启。完整执行顺序见 [Windows 测试工作流](../.github/workflows/test.yml)。
 
 ### 界面与设备检查
@@ -63,7 +76,14 @@ cargo test --locked --release --features custom-protocol --manifest-path src-tau
 
 ## 构建安装包、便携版和 MCPB
 
-打包前核对 [package.json](../package.json)、[Cargo.toml](../src-tauri/Cargo.toml)、[tauri.conf.json](../src-tauri/tauri.conf.json) 和 [MCPB 清单](../packaging/mcpb/manifest.json) 的版本，检查窗口标题和两个锁文件是否同步。
+打包前核对 [package.json](../package.json)、[Cargo.toml](../src-tauri/Cargo.toml) 和 [tauri.conf.json](../src-tauri/tauri.conf.json) 的版本，检查窗口标题和两个锁文件是否同步。
+
+### 何时发布 MCPB
+
+桌面版和 CLI 都内置 `mcp` 入口。独立的 MCPB、MCP Registry 和 Glama 按需更新。每次发版前，对照上次发布 MCPB 的标签检查累计改动。
+
+- 仅调整界面、CLI 命令或一般性能时，跳过 MCPB 打包和目录更新。保留上次发布的清单版本以及 [server.json](../server.json) 中的版本、下载地址和 SHA-256。
+- 工具名称、说明、参数、返回结构、行为或安装方式变化时，同步发布 MCPB。涉及共享后台、串口读写或日志格式时，验证旧 MCPB 与新后台的兼容性。影响 MCP 的安全问题、数据丢失风险或不兼容变更应及时发布。
 
 ### Windows 安装包
 
@@ -88,10 +108,14 @@ node --test tests/portable.test.mjs
 
 ### MCPB
 
-完成 `npm run portable` 后，在仓库根目录运行[打包脚本](../scripts/mcpb.ps1)。
+本次需要发布 MCPB 时，将 [MCPB 清单](../packaging/mcpb/manifest.json) 的版本与本次桌面版对齐。完成 `npm run portable` 后，在仓库根目录运行[打包脚本](../scripts/mcpb.ps1)。
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/mcpb.ps1
 ```
 
-脚本核对版本，并逐个校验包内的 `manifest.json`、`LICENSE` 和 `server/SerialDuo.exe`。产物位于 `build/<版本>/serialduo-mcp-win32.mcpb`，脚本会输出 SHA-256。发布前将 `server.json` 的版本、下载链接和 `fileSha256` 更新为本次发布的值。安装验证时，确认客户端无需选择程序路径，调用 `list_ports` 即可连接后台。退出 MCP 会话后后台可能仍在运行，按[退出与更新](../README.zh-CN.md#退出与更新)手动停止。
+脚本核对版本，并逐个校验包内的 `manifest.json`、`LICENSE` 和 `server/SerialDuo.exe`。产物位于 `build/<版本>/serialduo-mcp-win32.mcpb`，脚本会输出 SHA-256。
+
+1. 将 `server.json` 的版本、带标签的下载链接和 `fileSha256` 更新为本次发布的值。验证客户端无需选择程序路径，调用 `list_ports` 即可连接后台。退出 MCP 会话后后台可能仍在运行，按[退出与更新](../README.zh-CN.md#退出与更新)手动停止。
+2. 在 GitHub Release 上传同一份 MCPB，核对公开下载的 SHA-256，再运行 `mcp-publisher publish` 并核对 MCP Registry 收录的版本。
+3. 将 Glama 的构建提交切换到该标签对应的提交。使用 `--no-default-features` 构建，核对 `initialize` 的版本和 `tools/list`，再检查工具评分。Linux 构建仅供检查工具定义，实际打开 COM 口需要 Windows。

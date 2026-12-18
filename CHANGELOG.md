@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.2.2 — 2026-12-18
+
+- The standalone Windows x64 CLI runs without WebView2. Open ports, read or follow output, send text and search saved history from scripts. The desktop executable supports the same commands.
+- `ports` and `status` now exit successfully when the service is stopped. Check `running` in the JSON response. Neither query starts the service.
+- All 11 MCP tools now describe their inputs, structured results and side effects. Tool names and required arguments are unchanged. The MCPB ships with this release and will be updated as needed.
+
 ## 2.2.1 — 2026-12-18
 
 - The terminal opens on live output. Use **Direct input** to send keystrokes or **Commands** to edit before sending. On a connected port, `Ctrl+F` starts in the live view.

@@ -21,7 +21,7 @@ SerialDuo is a **serial terminal for Windows x64** available as an installer or 
 - **Hand off write access without reconnecting.** All sessions can write by default. Give one session exclusive write access and everyone else can still see the replies.
 - **Preview long responses.** With [capture enabled](#capture-long-output), `execute` saves responses over 64 KiB to a local file. On success, your assistant gets the file path and a preview of the beginning and end.
 
-[Quick start](#quick-start) · [Codex](#set-up-codex) · [WindTerm](#connect-windterm) · [Terminal guide](#terminal-guide) · [MCP tools](#mcp-tools) · [FAQ](#faq) · [Build from source](#build-from-source)
+[Quick start](#quick-start) · [Command line](#command-line) · [Codex](#set-up-codex) · [WindTerm](#connect-windterm) · [Terminal guide](#terminal-guide) · [MCP tools](#mcp-tools) · [FAQ](#faq) · [Build from source](#build-from-source)
 
 ## Quick start
 
@@ -29,9 +29,9 @@ Run `SerialDuo_<version>_x64-setup.exe` and choose **English** or **中文(简�
 
 > The installer is not code-signed yet, so Windows SmartScreen may warn on first run. Choose **More info → Run anyway**.
 
-For the portable version, extract the ZIP to a writable local folder and make sure the WebView2 Runtime is installed. On first launch, SerialDuo uses Simplified Chinese if that is your Windows display language. Otherwise it uses English. It saves this choice in the portable folder.
+For the portable desktop version, extract the ZIP to a writable local folder and make sure the WebView2 Runtime is installed. On first launch, SerialDuo uses Simplified Chinese if that is your Windows display language. Otherwise it uses English. It saves this choice in the portable folder.
 
-If you have the source, [build either package](#build-from-source).
+For command-line or MCP use, download `serialduo-cli-<version>-windows-x64.zip` from [Releases](https://github.com/Eicooool/SerialDuo/releases) or [build the standalone CLI](#build-from-source). Extract the ZIP and run `serialduo-cli.exe --help`. It runs without the desktop app or WebView2.
 
 ### Connect your board
 
@@ -41,11 +41,34 @@ If you have the source, [build either package](#build-from-source).
 
 **Change the app language** by pressing `Ctrl+,`, choosing **English** or **简体中文** under **Language** (界面语言), and clicking **Save** (保存).
 
+### Command line
+
+Open PowerShell in the extracted folder. With no arguments, `serialduo-cli.exe` prints help and `SerialDuo.exe` opens the desktop window. Both support the same commands and share the service, ports and logs for your Windows account.
+
+```powershell
+.\serialduo-cli.exe ports
+$state = .\serialduo-cli.exe status | ConvertFrom-Json
+$state.running
+.\serialduo-cli.exe status COM6
+```
+
+**Updating scripts** — `ports` and `status` never start the service. A stopped service used to cause a nonzero exit. Both queries now succeed with exit code `0`, `running: false` and `open: []`. Check `running` in the JSON response. The `ports` command also lists detected devices in `available`. For `status COM6`, `open` is a boolean and `connected` indicates whether the device is still connected. Connection failures, incompatible protocols and invalid arguments produce an error on stderr and a nonzero exit code.
+
+| Command | Behavior |
+| --- | --- |
+| `start`, `stop` | Reuse a running service or stop an idle one. Repeating either command succeeds. Stop fails while ports are open. |
+| `open COM6 --baudrate 115200` | Start the service if needed. Check device and settings first. Opening a port or toggling DTR or RTS can reset the board. |
+| `read COM6`, `tail COM6` | Read an open port. Use `--cursor` with `read` to resume. The `tail` command streams one JSON line per nonempty chunk starting at the oldest buffered data. Press Ctrl+C to exit. |
+| `send COM6 "uptime"` | Write the exact UTF-8 text once to an open port, without a newline. A successful write does not prove execution. |
+| `search COM6 "error" --limit 20` | Start the service if needed and search saved logs even after the port closes. Repeat with the same keyword and pass the returned `before` to `--before` until it is `null`. CLI and MCP tokens use different formats. Keep each token with the interface that issued it. |
+| `close COM6` | Close the shared port after all users have finished. |
+| `mcp` | Start an MCP session over stdio. Initialization and tool listing leave the service stopped until a tool needs it. |
+
 ### Set up Codex
 
 Starting with 2.2, one desktop window and multiple MCP sessions share a service per Windows account, even across folders and [compatible versions](#exit-and-update).
 
-Add this entry to your Codex `config.toml`. Set `command` to the absolute path of `SerialDuo.exe`, then restart the MCP session.
+Add this entry to your Codex `config.toml`. Set `command` to the absolute path of `SerialDuo.exe` or `serialduo-cli.exe`, then restart the MCP session.
 
 ```toml
 [mcp_servers.serialduo]
@@ -55,7 +78,7 @@ args = ["mcp"]
 
 ### Other MCP clients
 
-**MCPB on Windows x64.** In a client that supports MCPB, install the 2.2 bundle `serialduo-mcp-win32.mcpb`. It includes `SerialDuo.exe`, so you can skip desktop installation and path selection. The service can keep running after an MCP session ends. See [how to stop it](#exit-and-update).
+**MCPB on Windows x64.** Download `serialduo-mcp-win32.mcpb` from the [most recent release that includes it](https://github.com/Eicooool/SerialDuo/releases) and install it in a compatible client. The bundle includes `SerialDuo.exe` and may have an earlier version than the desktop app. The service can keep running after an MCP session ends. See [how to stop it](#exit-and-update).
 
 For manual setup, configure your client to run `SerialDuo.exe mcp` over stdio. In Claude Code, run the following command.
 
@@ -199,7 +222,7 @@ Each capture is limited to 128 MiB. Capture files can take up to 512 MiB per por
 
 **Upgrading from 2.1.x.** Stop each old service from its original folder before replacing the executable. Exit old MCP sessions and update their launch paths. Version 2.2 cannot detect a 2.1.x service running from a different folder. It does not migrate settings or logs. Note any custom log folder before opening the new version and select it again after upgrading.
 
-**Upgrading from 2.2.0 to 2.2.1.** Once capture has finished and all ports are closed, end old MCP sessions and stop the old service. Update all desktop copies and MCP bundles before restarting. History paging and custom log capacity require the new service. Opening an older desktop app can reset the capacity setting, and the old service can trim larger logs to the previous 8 MiB limit.
+**Upgrading from 2.2.0.** Once capture has finished and all ports are closed, end old MCP sessions and stop the old service. Update all desktop copies and MCP bundles before restarting. History paging and custom log capacity require service version 2.2.1 or later. Opening the 2.2.0 desktop app can reset the capacity setting, and the old service can trim larger logs to the previous 8 MiB limit.
 
 **Mixing versions from 2.2 onward.** When versions differ but the internal service protocol is compatible, SerialDuo reuses the running service. The desktop app shows a warning and `list_ports` returns `version_warning`. An incompatible protocol blocks the connection. Use the original version to stop the service manually, then start the new version. A version mismatch never triggers an automatic upgrade or restart.
 
@@ -252,7 +275,9 @@ Check that `%LOCALAPPDATA%\SerialDuo\runtime` is writable and look for `serve-er
 
 ## Build from source
 
-On Windows x64, install Node.js 24, the stable Rust MSVC toolchain, the MSVC C++ build tools, and the Windows SDK. Run these commands from the repository root.
+On Windows x64, install stable Rust for MSVC, the MSVC C++ build tools and the Windows SDK. From the repository root, run `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/portable.ps1 -Cli` to build `portable/serialduo-cli/serialduo-cli.exe` and its ZIP. If npm is installed, `npm run cli` runs the same script.
+
+For desktop builds, also install Node.js 24 and run these commands from the repository root.
 
 ```powershell
 npm ci

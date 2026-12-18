@@ -5,9 +5,10 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
 };
-#[cfg(windows)]
+#[cfg(all(windows, any(feature = "desktop", test)))]
 use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
 
+#[cfg(feature = "desktop")]
 pub fn home() -> Result<PathBuf> {
     let root = std::env::current_exe().map_err(err)?;
     Ok(root.parent().ok_or("无法确定程序目录")?.to_owned())
@@ -38,7 +39,9 @@ pub fn write_atomic(
     Ok(())
 }
 
+#[cfg(any(feature = "desktop", test))]
 const PORT_KEYS: &[&str] = &["aliases", "pins", "top", "configs", "baud"];
+#[cfg(any(feature = "desktop", test))]
 const DEFAULTS: &str = r#"{
     "defaults":{"baudrate":115200,"bytesize":8,"parity":"N","stopbits":1,"flow_control":"none","rts":false,"dtr":false},
     "language":"zh-CN","theme":"light",
@@ -49,6 +52,7 @@ const DEFAULTS: &str = r#"{
     "presets":["","",""]
 }"#;
 
+#[cfg(any(feature = "desktop", test))]
 fn filename(key: &str) -> &'static str {
     if PORT_KEYS.contains(&key) {
         "ports.json"
@@ -61,6 +65,7 @@ fn filename(key: &str) -> &'static str {
     }
 }
 
+#[cfg(any(feature = "desktop", test))]
 fn supported_ui_choice(key: &str, value: &Value) -> bool {
     match key {
         "language" => matches!(value.as_str(), Some("zh-CN" | "en")),
@@ -69,6 +74,7 @@ fn supported_ui_choice(key: &str, value: &Value) -> bool {
     }
 }
 
+#[cfg(any(feature = "desktop", test))]
 fn initial_language(ui_language: u16) -> &'static str {
     match ui_language {
         0x0004 | 0x0804 | 0x1004 => "zh-CN", // zh-Hans, zh-CN, zh-SG
@@ -113,6 +119,7 @@ pub fn logging(shared: &Path) -> Result<(PathBuf, u64)> {
     Ok((dir, capacity))
 }
 
+#[cfg(any(feature = "desktop", test))]
 pub fn read(dir: &Path, shared: &Path) -> Result<Value> {
     let mut prefs: Value = serde_json::from_str(DEFAULTS).unwrap();
     for file in ["settings.json", "ports.json", "commands.json"] {
@@ -149,6 +156,7 @@ pub fn read(dir: &Path, shared: &Path) -> Result<Value> {
     Ok(prefs)
 }
 
+#[cfg(any(feature = "desktop", test))]
 fn validate(p: &Value) -> Result<()> {
     let defaults: Value = serde_json::from_str(DEFAULTS).unwrap();
     for (k, v) in defaults.as_object().unwrap() {
@@ -203,6 +211,7 @@ fn validate(p: &Value) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(feature = "desktop", test))]
 pub fn save(dir: &Path, shared: &Path, prefs: &Value) -> Result<()> {
     validate(prefs)?;
     for (root, file) in [

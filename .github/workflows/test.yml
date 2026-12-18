@@ -7,6 +7,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
+      - run: ./scripts/portable.ps1 -Cli
+      - run: cargo test --locked --release --no-default-features --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml
       - uses: actions/setup-node@v6
         with:
           node-version: 24
@@ -15,4 +17,4 @@ jobs:
       - run: npm test
       - run: npm run portable
       - run: cargo test --locked --release --features custom-protocol --manifest-path src-tauri/Cargo.toml
-      - run: node --test tests/portable.test.mjs
+      - run: node --test tests/portable.test.mjs tests/cli.test.mjs

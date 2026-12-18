@@ -19,7 +19,7 @@ SerialDuo 是面向嵌入式开发的 **Windows x64 串口工具**，提供安�
 - **交接写入，不用重连。** 默认共享写入。指定一个会话独占写入后，其他会话仍能看设备响应。
 - **长日志先看首尾。** 为 `execute` [开启采集](#采集长输出)后，超过 64 KiB 的输出会写入本机文件。保存成功时，AI 拿到文件路径和首尾预览。
 
-[快速上手](#快速上手) · [接入 Codex](#接入-codex) · [接入 WindTerm](#接入-windterm) · [查看与发送](#查看与发送) · [MCP 工具](#mcp-工具) · [常见问题](#常见问题) · [源码构建](#源码与许可)
+[快速上手](#快速上手) · [命令行](#命令行) · [接入 Codex](#接入-codex) · [接入 WindTerm](#接入-windterm) · [查看与发送](#查看与发送) · [MCP 工具](#mcp-工具) · [常见问题](#常见问题) · [源码构建](#源码与许可)
 
 ## 快速上手
 
@@ -27,9 +27,9 @@ SerialDuo 是面向嵌入式开发的 **Windows x64 串口工具**，提供安�
 
 > 安装包暂未做代码签名，首次运行时 Windows SmartScreen 可能弹出警告，点击**更多信息 → 仍要运行**即可。
 
-使用便携版时，将 ZIP 解压到可写的本地目录，并确认已安装 WebView2 运行时。首次启动时，如果 Windows 显示语言为简体中文，界面就用简体中文，其他语言均使用英语。程序会在便携目录中保存这项选择。
+使用桌面便携版时，将 ZIP 解压到可写的本地目录，并确认已安装 WebView2 运行时。首次启动时，如果 Windows 显示语言为简体中文，界面就用简体中文，其他语言均使用英语。程序会在便携目录中保存这项选择。
 
-如果手上是源码，请先[构建安装包或便携包](#源码与许可)。
+只用命令行或 MCP 时，可以从 [Releases](https://github.com/Eicooool/SerialDuo/releases) 下载 `serialduo-cli-<版本>-windows-x64.zip`，解压后运行 `serialduo-cli.exe --help`，无需安装桌面版或 WebView2。也可以[从源码构建](#源码与许可)。
 
 ### 连接设备
 
@@ -37,11 +37,34 @@ SerialDuo 是面向嵌入式开发的 **Windows x64 串口工具**，提供安�
 2. 按 `Ctrl+K` 搜索串口号、硬件描述或别名，选中目标串口。如果 WindTerm 等终端正在占用这个 COM 口，先断开原连接，稍后改用[本机 Telnet](#接入-windterm)。
 3. 打开串口或切换 DTR、RTS 可能使设备复位。核对设备、波特率和[其他串口参数](#串口参数与重连)后，点击 **连接串口**。终端默认实时显示设备发来的数据。
 
+### 命令行
+
+在解压目录打开 PowerShell。直接运行 `serialduo-cli.exe` 会显示帮助。`SerialDuo.exe` 支持相同的命令，无参数时打开桌面窗口。两个版本共用当前 Windows 账户的后台、串口和日志。
+
+```powershell
+.\serialduo-cli.exe ports
+$state = .\serialduo-cli.exe status | ConvertFrom-Json
+$state.running
+.\serialduo-cli.exe status COM6
+```
+
+**脚本兼容性**　`ports` 和 `status` 不启动后台。以前后台未运行时查询会失败，现在查询成功退出码为 `0`，请改读 `running`。后台未运行时两者返回 `running: false` 和 `open: []`，`ports` 还会枚举系统串口并返回 `available`。`status COM6` 的 `open` 是布尔值，`connected` 表示设备是否仍连接。连接失败、协议不兼容和参数错误会写入标准错误并返回非零退出码。
+
+| 命令 | 行为 |
+| --- | --- |
+| `start`、`stop` | 可重复执行。已有后台时复用，已停止时再次停止也成功。还有串口打开时拒绝停止。 |
+| `open COM6 --baudrate 115200` | 按需启动后台。请先核实设备和参数，打开串口或切换 DTR、RTS 可能使设备复位。 |
+| `read COM6`、`tail COM6` | 只读已打开的串口。`read` 可用 `--cursor` 接续上次读取。`tail` 从缓冲区起点持续输出，每个非空数据块一行 JSON，按 Ctrl+C 结束。 |
+| `send COM6 "uptime"` | 向已打开的串口原样写入 UTF-8 文本，不追加换行，不自动重试。写入成功不代表命令已执行。 |
+| `search COM6 "error" --limit 20` | 按需启动后台。串口关闭后仍可查磁盘日志。用相同关键词和 `--before` 传回上一页的 `before`，直到该值为 `null`。CLI 和 MCP 的翻页参数格式不同，请在各自的接口内使用。 |
+| `close COM6` | 关闭所有会话共用的串口，请确认其他人已用完。 |
+| `mcp` | 通过标准输入输出提供 MCP。仅初始化和列出工具不会启动后台，实际调用工具时按需启动。 |
+
 ### 接入 Codex
 
 从 2.2 起，同一 Windows 账户下，一个桌面窗口和多个 MCP 会话共用一个后台。程序可以放在不同目录，[版本不同但协议兼容](#退出与更新)时也能共用。
 
-在 Codex 的 `config.toml` 中加入以下配置。将 `command` 换成 `SerialDuo.exe` 的绝对路径，再重启对应的 MCP 会话。
+在 Codex 的 `config.toml` 中加入以下配置。将 `command` 换成 `SerialDuo.exe` 或 `serialduo-cli.exe` 的绝对路径，再重启对应的 MCP 会话。
 
 ```toml
 [mcp_servers.serialduo]
@@ -51,7 +74,7 @@ args = ["mcp"]
 
 ### 接入其他 MCP 客户端
 
-**通过 MCPB 安装。** 在 Windows x64 上，支持 MCPB 的客户端可直接安装 2.2 版 `serialduo-mcp-win32.mcpb`。包内自带 `SerialDuo.exe`，无需预装桌面版或选择程序路径。退出 MCP 会话后，后台仍可能运行，参见[停止方法](#退出与更新)。
+**通过 MCPB 安装。** 在 [Releases](https://github.com/Eicooool/SerialDuo/releases) 中找到最近一次包含 `serialduo-mcp-win32.mcpb` 的发布，下载后用支持 MCPB 的 Windows x64 客户端安装。包内自带 `SerialDuo.exe`，版本可能早于桌面版。退出 MCP 会话后，后台仍可能运行，参见[停止方法](#退出与更新)。
 
 手动配置时，让客户端通过 stdio 运行 `SerialDuo.exe mcp`。在 Claude Code 中执行以下命令。
 
@@ -191,7 +214,7 @@ Codex    ── MCP ────┘
 
 **从 2.1.x 升级。** 替换程序前，先在每个原目录用旧版程序停止后台，退出旧版 MCP 会话并更新启动路径。2.2 无法自动检测其他目录的 2.1.x 后台，也不会自动迁移旧配置或日志。若要沿用自定义日志目录，请先记下路径，升级后重新选择。
 
-**从 2.2.0 升级到 2.2.1。** 等采集结束、所有串口断开后，退出旧版 MCP 会话并停止旧后台。更新所有桌面程序和 MCPB，再启动新版。历史翻页和自定义日志容量需要新版后台。再次打开旧版桌面程序可能重置日志容量，旧后台也可能按原来的 8 MiB 上限覆盖记录。
+**从 2.2.0 升级。** 等采集结束、所有串口断开后，退出旧版 MCP 会话并停止旧后台。更新所有桌面程序和 MCPB，再启动新版。历史翻页和自定义日志容量需要 2.2.1 或更新的后台。再次打开 2.2.0 桌面程序可能重置日志容量，旧后台也可能按原来的 8 MiB 上限覆盖记录。
 
 **从 2.2 起混用不同版本。** 若内部通信协议兼容，程序会复用正在运行的后台。桌面窗口会提示版本差异，`list_ports` 会返回 `version_warning`。若协议不兼容，连接会报错。请用原版本手动停止后台，再启动新版。程序不会因版本差异强制升级或自动重启后台。
 
@@ -244,7 +267,9 @@ MCP 返回的 `before` 表示还有更早的匹配项，`incomplete` 表示日�
 
 ## 源码与许可
 
-在 Windows x64 上准备 Node.js 24、Rust stable MSVC、MSVC C++ 工具链和 Windows SDK，然后在仓库根目录运行以下命令。
+在 Windows x64 上准备 Rust stable MSVC、MSVC C++ 工具链和 Windows SDK。在仓库根目录运行 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/portable.ps1 -Cli` 即可生成 `portable/serialduo-cli/serialduo-cli.exe` 和对应 ZIP。已有 npm 时也可以运行 `npm run cli`。
+
+桌面版还需要 Node.js 24。在仓库根目录运行以下命令。
 
 ```powershell
 npm ci
