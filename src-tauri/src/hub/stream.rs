@@ -1,0 +1,153 @@
+use super::{now, ErrorPayload, Result};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{collections::BTreeMap, sync::Arc};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StreamFrame {
+    pub event: String,
+    pub ts_ms: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub port: String,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub data: Value,
+}
+
+struct Subscriber {
+    filter: Value,
+    tx: mpsc::Sender<Arc<StreamFrame>>,
+    dropped: BTreeMap<String, (Value, u64)>,
+    cancel: CancellationToken,
+}
+impl Subscriber {
+    fn accepts(&self, frame: &StreamFrame) -> bool {
+        let matches = |key: &str, v: &str| {
+            self.filter[key]
+                .as_array()
+                .is_none_or(|a| a.iter().any(|s| s == "*" || s == v))
+        };
+        (frame.port.is_empty() || matches("ports", &frame.port))
+            && matches("events", &frame.event)
+            && !(self.filter["mode"] == "alerts_only"
+                && matches!(frame.event.as_str(), "rx" | "tx"))
+    }
+    fn overflow(&mut self) {
+        while let Some((port, (cursor, count))) = self.dropped.first_key_value() {
+            let notice = StreamFrame {
+                event: "rx_overflow".into(),
+                ts_ms: now(),
+                port: port.clone(),
+                data: json!({"cursor_end":cursor,"dropped_chunks":count}),
+            };
+            if self.tx.try_send(Arc::new(notice)).is_err() {
+                break;
+            }
+            self.dropped.pop_first();
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Events(Mutex<BTreeMap<String, Subscriber>>);
+impl Events {
+    pub fn subscribe(
+        &self,
+        id: &str,
+        args: Value,
+        cancel: CancellationToken,
+    ) -> Result<mpsc::Receiver<Arc<StreamFrame>>> {
+        if !args.is_object()
+            || !matches!(args["mode"].as_str(), Some("full" | "alerts_only") | None)
+            || ["ports", "events"].iter().any(|k| {
+                args.get(k).is_some_and(|v| {
+                    v.as_array()
+                        .is_none_or(|a| a.iter().any(|v| !v.is_string()))
+                })
+            })
+        {
+            return Err(ErrorPayload::invalid(
+                "subscribe",
+                "invalid mode, events or ports",
+            ));
+        }
+        let (tx, rx) = mpsc::channel(512);
+        self.0.lock().insert(
+            id.into(),
+            Subscriber {
+                filter: args,
+                tx,
+                dropped: BTreeMap::new(),
+                cancel,
+            },
+        );
+        Ok(rx)
+    }
+    pub fn remove(&self, id: &str) {
+        self.0.lock().remove(id);
+    }
+    pub fn drain(&self, id: &str) {
+        if let Some(sub) = self.0.lock().get_mut(id) {
+            sub.overflow();
+        }
+    }
+    pub fn active(&self) -> bool {
+        !self.0.lock().is_empty()
+    }
+    pub fn emit(&self, event: &str, port: &str, data: Value) {
+        self.send(StreamFrame {
+            event: event.into(),
+            port: port.into(),
+            ts_ms: now(),
+            data,
+        });
+    }
+    pub fn send(&self, frame: StreamFrame) {
+        let frame = Arc::new(frame);
+        for (id, sub) in self.0.lock().iter_mut() {
+            if frame.event.starts_with("approval_") && id != "gui" || !sub.accepts(&frame) {
+                continue;
+            }
+            if frame.event == "rx" && (sub.tx.capacity() <= 8 || !sub.dropped.is_empty()) {
+                let entry = sub.dropped.entry(frame.port.clone()).or_default();
+                entry.0 = frame.data["cursor_end"].clone();
+                entry.1 += 1;
+                continue;
+            }
+            if sub.tx.try_send(frame.clone()).is_err() {
+                sub.cancel.cancel();
+            }
+        }
+    }
+}
+
+#[test]
+fn overflow_is_signalled_without_blocking_the_producer() {
+    let events = Events::default();
+    let mut stream = events
+        .subscribe("test", json!({"mode":"full"}), CancellationToken::new())
+        .unwrap();
+    for n in 1..=900 {
+        events.emit("rx", "COM1", json!({"cursor_end":n}));
+    }
+    events.emit("marker", "COM1", json!({}));
+    events.drain("test");
+    let mut received = 0;
+    let mut dropped = 0;
+    let mut marker = false;
+    while let Ok(frame) = stream.try_recv() {
+        match frame.event.as_str() {
+            "rx" => received += 1,
+            "rx_overflow" => {
+                assert_eq!(frame.data["cursor_end"], 900);
+                dropped = frame.data["dropped_chunks"].as_u64().unwrap();
+            }
+            "marker" => marker = true,
+            _ => panic!(),
+        }
+    }
+    assert!(marker && dropped > 0);
+    assert_eq!(received + dropped, 900);
+}

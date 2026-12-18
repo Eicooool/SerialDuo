@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["version", "profiles"],
+  "additionalProperties": false,
+  "properties": {
+    "version": { "type": "integer", "const": 3 },
+    "profiles": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "alias", "match", "serial"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{1,47}$" },
+          "alias": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "notes": {
+            "type": "string",
+            "maxLength": 512,
+            "default": "",
+            "description": "Board & safety notes exposed to MCP list_ports and approval banner."
+          },
+          "match": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "hwid_exact": { "type": ["string", "null"], "default": null },
+              "vid_pid": { "type": ["string", "null"], "pattern": "^[0-9A-F]{4}:[0-9A-F]{4}$", "default": null },
+              "port_fallback": { "type": ["string", "null"], "pattern": "^COM[1-9][0-9]{0,4}$", "default": null }
+            }
+          },
+          "serial": {
+            "type": "object",
+            "required": ["baudrate", "bytesize", "parity", "stopbits", "flow_control", "dtr", "rts"],
+            "additionalProperties": false,
+            "properties": {
+              "baudrate": { "type": "integer", "minimum": 50, "maximum": 4000000, "default": 115200 },
+              "bytesize": { "type": "integer", "minimum": 5, "maximum": 8, "default": 8 },
+              "parity": { "type": "string", "enum": ["N", "E", "O", "M", "S"], "default": "N" },
+              "stopbits": { "type": "number", "enum": [1, 1.5, 2], "default": 1 },
+              "flow_control": { "type": "string", "enum": ["none", "rtscts", "xonxoff"], "default": "none" },
+              "dtr": { "type": "boolean", "default": false },
+              "rts": { "type": "boolean", "default": false }
+            }
+          },
+          "encoding": { "type": "string", "enum": ["utf-8", "gb18030", "latin-1"], "default": "utf-8" },
+          "line_ending": { "type": "string", "enum": ["", "\r", "\n", "\r\n"], "default": "\r" },
+          "prompt_regex": { "type": ["string", "null"], "maxLength": 256, "default": null },
+          "highlight_preset": {
+            "type": "string",
+            "enum": ["generic", "linux_kernel", "uboot", "esp_idf", "rt_thread", "at"],
+            "default": "generic"
+          },
+          "pinned": { "type": "boolean", "default": false },
+          "auto_reconnect": { "type": "boolean", "default": false },
+          "permission_policy": {
+            "type": ["string", "null"],
+            "enum": ["read_only", "approve_write", "shared", "exclusive", null],
+            "default": null
+          },
+          "telnet_mode": { "type": "string", "enum": ["disabled", "read_only", "shared"], "default": "shared" },
+          "telnet_fixed_port": { "type": ["integer", "null"], "minimum": 1024, "maximum": 65535, "default": null },
+          "raw_tcp": { "type": "boolean", "default": false },
+          "raw_tcp_http_guard": { "type": "boolean", "default": true },
+          "reset_preset": {
+            "type": "string",
+            "enum": ["none", "esp32_reset", "esp32_bootloader", "stm32_reset", "dtr_reset", "rts_reset"],
+            "default": "none"
+          },
+          "boot_patterns": {
+            "type": "array",
+            "items": { "type": "string", "maxLength": 128 },
+            "default": ["U-Boot ", "Booting Linux", "rst:0x", "RT-Thread"]
+          },
+          "triggers": {
+            "type": "array",
+            "maxItems": 32,
+            "items": {
+              "type": "object",
+              "required": ["id", "name", "pattern", "severity"],
+              "additionalProperties": false,
+              "properties": {
+                "id": { "type": "string" },
+                "name": { "type": "string", "maxLength": 48 },
+                "pattern": { "type": "string", "maxLength": 128 },
+                "regex": { "type": "boolean", "default": false },
+                "severity": { "type": "string", "enum": ["info", "warn", "error"] },
+                "enabled": { "type": "boolean", "default": true },
+                "auto_marker": { "type": "boolean", "default": false },
+                "auto_incident": { "type": "boolean", "default": false }
+              }
+            },
+            "default": []
+          },
+          "last_seen_port": { "type": ["string", "null"], "default": null }
+        }
+      }
+    }
+  }
+}

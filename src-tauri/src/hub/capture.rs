@@ -1,179 +1,285 @@
-use super::{decode, port::PAGE, Result};
+use super::{decode, port::PAGE, ErrorCode::*, ErrorPayload, Result};
+use crate::{config::LogConfig, journal::strip_ansi};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::Local;
+use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::{
     fs,
     io::{self, Write},
-    path::Path,
-    sync::Mutex,
+    path::{Path, PathBuf},
+    time::SystemTime,
 };
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 const PREVIEW: usize = 1024;
 const FILE_LIMIT: u64 = 128 << 20;
-const PORT_LIMIT: u64 = 512 << 20;
+static PUBLISH: Mutex<()> = Mutex::new(());
 
-#[derive(Default)]
-pub(super) struct Output<'a> {
-    port_dir: Option<&'a Path>,
-    received: u64,
-    gaps: u64,
-    overlap: usize,
-    tail: Vec<u8>,
-    head: Vec<u8>,
-    file: Option<NamedTempFile>,
-    error: Option<String>,
+pub(crate) fn safe_dir(root: &Path, port: &str, leaf: &str, create: bool) -> io::Result<PathBuf> {
+    if super::name(port).ok().as_deref() != Some(port) {
+        return Err(io::Error::other("Invalid port path"));
+    }
+    if create {
+        fs::create_dir_all(root)?;
+    }
+    let base = root.canonicalize()?;
+    let mut path = base.clone();
+    for component in [port, leaf] {
+        path.push(component);
+        if create {
+            match fs::create_dir(&path) {
+                Ok(()) => (),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(e) => return Err(e),
+            }
+        }
+        let meta = fs::symlink_metadata(&path)?;
+        if !meta.is_dir() || reparse(&meta) {
+            return Err(io::Error::other("Unsafe log directory"));
+        }
+        let actual = path.canonicalize()?;
+        #[cfg(windows)]
+        let valid = actual.as_os_str().eq_ignore_ascii_case(path.as_os_str());
+        #[cfg(not(windows))]
+        let valid = actual == path;
+        if !valid {
+            return Err(io::Error::other("Invalid log directory"));
+        }
+        path = actual;
+    }
+    Ok(root.join(port).join(leaf))
+}
+pub(super) fn reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.is_symlink()
+    }
 }
 
-impl<'a> Output<'a> {
-    pub fn new(port_dir: Option<&'a Path>) -> Self {
+pub(super) fn entries(dir: &Path) -> io::Result<Vec<(SystemTime, PathBuf, u64)>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if !path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("log"))
+        {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_file() && !reparse(&meta) {
+            files.push((meta.modified()?, path, meta.len()));
+        }
+    }
+    files.sort_unstable();
+    Ok(files)
+}
+
+fn quota(limit: u64) -> ErrorPayload {
+    CaptureQuotaExceeded.error("Capture quota exceeded", json!({"limit_bytes":limit}))
+}
+fn publish(
+    file: NamedTempFile,
+    received: u64,
+    limit: u64,
+    lru: bool,
+) -> Result<(String, Vec<String>)> {
+    file.as_file().sync_all()?;
+    if file.as_file().metadata()?.len() != received {
+        return Err(io::Error::other("Capture length mismatch").into());
+    }
+    if received > limit.min(FILE_LIMIT) {
+        return Err(quota(limit.min(FILE_LIMIT)));
+    }
+    let _guard = PUBLISH.lock();
+    let dir = file.path().parent().unwrap();
+    let files = entries(dir)?;
+    let mut total = received + files.iter().map(|f| f.2).sum::<u64>();
+    let mut evicted = Vec::new();
+    if total > limit && !lru {
+        return Err(quota(limit));
+    }
+    let id = format!(
+        "{}-{}",
+        Local::now().format("%Y%m%d-%H%M%S"),
+        Uuid::new_v4().simple()
+    );
+    let path = dir.join(format!("{id}.log"));
+    file.persist_noclobber(&path).map_err(|e| e.error)?;
+    for (_, old, size) in files {
+        if total <= limit {
+            break;
+        }
+        if let Err(e) = fs::remove_file(&old) {
+            let _ = fs::remove_file(&path);
+            return Err(e.into());
+        }
+        total -= size;
+        evicted.push(old.file_stem().unwrap().to_string_lossy().into_owned());
+    }
+    Ok((id, evicted))
+}
+
+#[derive(Default)]
+pub(super) struct Output {
+    capture: Option<(LogConfig, String)>,
+    pub received: u64,
+    gaps: u64,
+    pub tail: Vec<u8>,
+    head: Vec<u8>,
+    file: Option<NamedTempFile>,
+    error: Option<ErrorPayload>,
+}
+impl Output {
+    pub fn new(capture: Option<(LogConfig, String)>) -> Self {
         Self {
-            port_dir,
+            capture,
             ..Self::default()
         }
     }
-
-    pub fn push(&mut self, bytes: &[u8], lost: u64, needle: &[u8]) -> bool {
+    pub fn push(&mut self, bytes: &[u8], lost: u64) {
         self.received += bytes.len() as u64;
         self.gaps += lost;
-        if lost > 0 {
-            self.overlap = 0;
+        if self.head.len() < PREVIEW {
+            self.head
+                .extend_from_slice(&bytes[..bytes.len().min(PREVIEW - self.head.len())]);
         }
-        let from = self.tail.len() - self.overlap;
         self.tail.extend_from_slice(bytes);
-        let matched = self.tail[from..].windows(needle.len()).any(|w| w == needle);
-        self.overlap = (self.overlap + bytes.len()).min(needle.len() - 1);
-
-        let mut keep = PAGE;
-        if let Some(dir) = self.port_dir.filter(|_| self.received > PAGE as u64) {
-            if self.error.is_none() {
-                if let Err(e) = self.append(dir, bytes) {
-                    self.error = Some(e.to_string());
-                    self.file = None;
-                }
+        if self.capture.is_some() && self.error.is_none() {
+            if let Err(e) = self.append(bytes) {
+                self.file = None;
+                self.error = Some(e);
             }
-            keep = PREVIEW.max(self.overlap);
         }
-        self.tail.drain(..self.tail.len().saturating_sub(keep));
-        matched
+        self.tail.drain(..self.tail.len().saturating_sub(PAGE));
     }
-
-    fn append(&mut self, dir: &Path, bytes: &[u8]) -> io::Result<()> {
+    fn append(&mut self, bytes: &[u8]) -> Result<()> {
         if self.received > FILE_LIMIT {
-            return Err(io::Error::other("Capture exceeds 128 MiB"));
+            return Err(quota(FILE_LIMIT));
         }
-        if let Some(file) = &mut self.file {
-            return file.write_all(bytes);
+        if let Some(f) = self.file.as_mut() {
+            f.write_all(bytes)?;
+        } else if self.received > PAGE as u64 {
+            let (cfg, port) = self.capture.as_ref().unwrap();
+            let mut f = NamedTempFile::new_in(safe_dir(&cfg.root, port, "captures", true)?)?;
+            f.write_all(&self.tail)?;
+            self.file = Some(f);
         }
-        // 首次超限时，tail 仍包含发送后读到的全部前缀和当前块。
-        self.head.extend_from_slice(&self.tail[..PREVIEW]);
-        let root = dir.parent().unwrap().canonicalize()?;
-        let dir = root.join(dir.file_name().unwrap());
-        if dir.canonicalize()? != dir {
-            return Err(io::Error::other("Invalid port log directory"));
-        }
-        let folder = dir.join("captures");
-        fs::create_dir_all(&folder)?;
-        if folder.canonicalize()? != folder {
-            return Err(io::Error::other("Invalid capture directory"));
-        }
-        let mut file = NamedTempFile::new_in(folder)?;
-        file.write_all(&self.tail)?;
-        self.file = Some(file);
         Ok(())
     }
-
-    pub fn finish(mut self, encoding: &str, out: &mut Value) -> Result<()> {
-        if self.port_dir.is_none() || self.received <= PAGE as u64 {
-            out["text"] = json!(decode(&self.tail, encoding)?);
-            out["base64"] = json!(STANDARD.encode(&self.tail));
+    pub fn finish(mut self, args: &Value, out: &mut Value) -> Result<()> {
+        let encoding = super::text(args, "encoding", Some("utf-8"))?;
+        let render = |data: &[u8]| -> Result<String> {
+            let s = decode(data, encoding)?;
+            Ok(if args["strip_ansi"] != false {
+                strip_ansi(&s)
+            } else {
+                s
+            })
+        };
+        out["received_bytes"] = json!(self.received);
+        out["rx_gap_bytes"] = json!(self.gaps);
+        if self.capture.is_none() || self.received <= PAGE as u64 {
+            out["text"] = json!(render(&self.tail)?);
+            if args["include_base64"] == true {
+                out["base64"] = json!(STANDARD.encode(&self.tail));
+            }
         }
-        let Some(dir) = self.port_dir else {
+        let Some((cfg, port)) = self.capture else {
             out["bytes_lost"] = json!(self.gaps + self.received - self.tail.len() as u64);
             return Ok(());
         };
-        let mut path = None;
-        if let Some(file) = self.file {
-            match publish(file, self.received, PORT_LIMIT) {
-                Ok(name) => {
-                    path = Some(format!(
-                        "{}/captures/{name}",
-                        dir.file_name().unwrap().to_string_lossy()
-                    ))
-                }
-                Err(e) => self.error = Some(e.to_string()),
-            }
-        }
         let mut omitted = 0;
         if self.received > PAGE as u64 {
             let tail = &self.tail[self.tail.len() - PREVIEW..];
-            out["preview"] =
-                json!({"head":decode(&self.head, encoding)?, "tail":decode(tail, encoding)?});
+            out["preview"] = json!({"head":render(&self.head)?,"tail":render(tail)?});
             omitted = self.received - (2 * PREVIEW) as u64;
         }
-        out["received_bytes"] = json!(self.received);
-        out["rx_gap_bytes"] = json!(self.gaps);
+        let mut saved = None;
+        let mut evicted = vec![];
+        if let Some(file) = self.file {
+            match publish(file, self.received, cfg.quota, cfg.lru) {
+                Ok((id, removed)) => {
+                    saved = Some(id);
+                    evicted = removed;
+                }
+                Err(e) => self.error = Some(e),
+            }
+        }
+        let path = saved.as_ref().map(|id| format!("{port}/captures/{id}.log"));
         out["preview_omitted_bytes"] = json!(omitted);
-        out["saved_bytes"] = json!(if path.is_some() { self.received } else { 0 });
+        out["saved_bytes"] = json!(if saved.is_some() { self.received } else { 0 });
+        out["capture_id"] = json!(saved);
         out["capture_path"] = json!(path);
+        out["capture_abs_path"] = json!(saved.map(|id| cfg
+            .root
+            .join(port)
+            .join("captures")
+            .join(format!("{id}.log"))));
+        out["evicted_captures"] = json!(evicted);
         out["capture_error"] = json!(self.error);
         out["capture_complete"] = json!(self.gaps == 0 && self.error.is_none());
         Ok(())
     }
 }
 
-fn publish(file: NamedTempFile, received: u64, limit: u64) -> io::Result<String> {
-    file.as_file().sync_all()?;
-    if file.as_file().metadata()?.len() != received {
-        return Err(io::Error::other("Capture length mismatch"));
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mixed_case_capture_folder_and_lru() {
+        let tmp = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        fs::create_dir_all(tmp.path().join("com3/Captures")).unwrap();
+        let dir = safe_dir(tmp.path(), "COM3", "captures", true).unwrap();
+        let old = dir.join("old.log");
+        fs::write(&old, b"old").unwrap();
+        let create = || {
+            let mut f = NamedTempFile::new_in(&dir).unwrap();
+            f.write_all(b"new").unwrap();
+            f
+        };
+        assert!(publish(create(), 2, 6, true).is_err());
+        assert_eq!(
+            publish(create(), 3, 5, false).unwrap_err().code,
+            CaptureQuotaExceeded
+        );
+        assert_eq!(fs::read(&old).unwrap(), b"old");
+        let (id, removed) = publish(create(), 3, 5, true).unwrap();
+        assert_eq!(removed, ["old"]);
+        assert_eq!(fs::read(dir.join(format!("{id}.log"))).unwrap(), b"new");
+        assert!(safe_dir(tmp.path(), "../COM3", "captures", true).is_err());
+        let f = NamedTempFile::new_in(&dir).unwrap();
+        f.as_file().set_len(FILE_LIMIT + 1).unwrap();
+        assert_eq!(
+            publish(f, FILE_LIMIT + 1, 512 << 20, true)
+                .unwrap_err()
+                .code,
+            CaptureQuotaExceeded
+        );
     }
-    // 串行核算和发布，避免并发命令同时用掉同一份剩余容量。
-    static PUBLISH: Mutex<()> = Mutex::new(());
-    let _guard = PUBLISH.lock().unwrap();
-    let dir = file.path().parent().unwrap();
-    let mut total = received;
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if entry.path().extension().is_some_and(|e| e == "log") {
-            total = total.saturating_add(entry.metadata()?.len());
-            if total > limit {
-                return Err(io::Error::other(
-                    "Capture quota exceeded. Move or remove old .log files.",
-                ));
-            }
+    #[test]
+    fn default_quota_evicts_only_oldest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        for i in 0..4 {
+            let f = fs::File::create(dir.join(format!("cap{i}.log"))).unwrap();
+            f.set_len(FILE_LIMIT).unwrap();
+            f.set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100 + i))
+                .unwrap();
         }
-    }
-    let name = format!(
-        "{}-{}.log",
-        Local::now().format("%Y%m%d-%H%M%S"),
-        Uuid::new_v4().simple()
-    );
-    let dest = dir.join(&name);
-    file.persist_noclobber(dest).map_err(|e| e.error)?;
-    Ok(name)
-}
-
-#[test]
-fn expect_cannot_span_a_gap() {
-    let mut output = Output::new(None);
-    assert!(!output.push(b"ab", 0, b"abcd"));
-    assert!(!output.push(b"c", 1, b"abcd"));
-    assert!(!output.push(b"d", 0, b"abcd"));
-    assert!(output.push(b"abcd", 0, b"abcd"));
-}
-
-#[test]
-fn failed_publication_preserves_existing_files_and_discards_temp() {
-    let dir = tempfile::tempdir().unwrap();
-    let old = dir.path().join("old.log");
-    fs::write(&old, b"keep").unwrap();
-    for received in [2, 3] {
-        let mut file = NamedTempFile::new_in(dir.path()).unwrap();
-        file.write_all(b"new").unwrap();
-        assert!(publish(file, received, 6).is_err());
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
-        assert_eq!(fs::read(&old).unwrap(), b"keep");
+        let mut f = NamedTempFile::new_in(dir).unwrap();
+        f.write_all(b"new").unwrap();
+        assert_eq!(publish(f, 3, 512 << 20, true).unwrap().1, ["cap0"]);
+        assert_eq!(entries(dir).unwrap().len(), 4);
     }
 }

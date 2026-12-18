@@ -1,11 +1,15 @@
-use super::{Config, Device, Result};
+use super::{Config, Device, ErrorPayload, Result};
 use serde_json::{json, Value};
 use std::sync::Arc;
+#[cfg(any(windows, test, feature = "test-loopback"))]
+use std::time::Duration;
+#[cfg(any(windows, test, feature = "test-loopback"))]
+use tokio_util::sync::CancellationToken;
 
 pub(crate) fn inventory() -> Result<Vec<Value>> {
     use serialport::SerialPortType;
     let mut rows = Vec::new();
-    for info in serialport::available_ports().map_err(|e| e.to_string())? {
+    for info in serialport::available_ports().map_err(|e| ErrorPayload::io("", e))? {
         let Ok(port) = super::name(&info.port_name) else {
             continue;
         };
@@ -27,30 +31,90 @@ pub(crate) fn inventory() -> Result<Vec<Value>> {
                 format!("Bluetooth:{port}"),
             ),
             SerialPortType::PciPort => ("PCI Serial Port".to_owned(), format!("PCI:{port}")),
-            _ => ("通信端口".to_owned(), format!("Serial:{port}")),
+            _ => ("Serial Port".to_owned(), format!("Serial:{port}")),
         };
         let suffix = format!(" ({port})");
         let description = description.strip_suffix(&suffix).unwrap_or(&description);
         rows.push(json!({"port":port,"description":description,"hwid":hwid}));
     }
+    #[cfg(feature = "test-loopback")]
+    {
+        rows.retain(|p| p["port"] != "COM65535");
+        rows.push(json!({"port":"COM65535","description":"Memory loopback","hwid":"USB VID:PID=0000:FFFF SER=LOOP"}));
+    }
     Ok(rows)
 }
 
-#[cfg(not(windows))]
-pub(super) fn open(_name: &str, _config: &Config) -> Result<Arc<dyn Device>> {
-    Err("Opening COM ports requires Windows".into())
+pub(super) fn open(name: &str, config: &Config) -> Result<Arc<dyn Device>> {
+    #[cfg(feature = "test-loopback")]
+    if name == "COM65535" {
+        return Ok(Arc::new(Loopback::default()));
+    }
+    #[cfg(windows)]
+    {
+        Ok(Arc::new(
+            windows::Serial::new(name, config).map_err(|e| ErrorPayload::io(name, e))?,
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = config;
+        Err(ErrorPayload::io(name, "Opening COM ports requires Windows"))
+    }
 }
 
-#[cfg(windows)]
-pub(super) fn open(name: &str, config: &Config) -> Result<Arc<dyn Device>> {
-    let handle =
-        windows::Serial::new(name, config).map_err(|e| format!("Cannot open {name}: {e}"))?;
-    Ok(Arc::new(handle))
+#[cfg(any(feature = "test-loopback", test))]
+#[derive(Default)]
+pub(super) struct Loopback {
+    data: parking_lot::Mutex<(std::collections::VecDeque<u8>, bool)>,
+    ready: parking_lot::Condvar,
+}
+#[cfg(any(feature = "test-loopback", test))]
+impl Device for Loopback {
+    fn read(&self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        let mut state = self.data.lock();
+        while state.0.is_empty() && !state.1 {
+            self.ready.wait(&mut state);
+        }
+        std::io::Read::read(&mut state.0, bytes)
+    }
+    fn write(&self, bytes: &[u8], _: Duration, _: &CancellationToken) -> std::io::Result<usize> {
+        self.data.lock().0.extend(bytes);
+        self.ready.notify_all();
+        Ok(bytes.len())
+    }
+    fn cancel(&self) {
+        self.data.lock().1 = true;
+        self.ready.notify_all();
+    }
+}
+
+#[cfg(any(windows, test))]
+fn compute_timeouts(baudrate: u32) -> windows_sys::Win32::Devices::Communication::COMMTIMEOUTS {
+    use windows_sys::Win32::Devices::Communication::COMMTIMEOUTS;
+    let ms_per_byte = 12_000u32.div_ceil(baudrate.max(50)).max(1);
+    COMMTIMEOUTS {
+        ReadIntervalTimeout: u32::MAX,
+        ReadTotalTimeoutMultiplier: u32::MAX,
+        ReadTotalTimeoutConstant: 100,
+        WriteTotalTimeoutMultiplier: ms_per_byte.saturating_mul(2).max(2),
+        WriteTotalTimeoutConstant: 2_000,
+    }
+}
+
+#[test]
+fn timeout_formula_covers_slow_and_fast_drivers() {
+    for baud in [50, 300, 1200, 9600, 115200, 1500000, 3000000, 4000000] {
+        let t = compute_timeouts(baud);
+        assert_eq!(t.WriteTotalTimeoutMultiplier, 12_000u32.div_ceil(baud) * 2);
+        assert_eq!(t.ReadTotalTimeoutConstant, 100);
+        assert_eq!(t.WriteTotalTimeoutConstant, 2000);
+    }
 }
 
 #[cfg(windows)]
 mod windows {
-    use super::{Config, Device};
+    use super::{compute_timeouts, CancellationToken, Config, Device, Duration};
     use std::io;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::ptr::{null, null_mut};
@@ -61,7 +125,7 @@ mod windows {
             CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
         },
         System::{
-            Threading::CreateEventW,
+            Threading::{CreateEventW, WaitForSingleObject},
             IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
         },
     };
@@ -116,6 +180,27 @@ mod windows {
             | (rts << 12);
     }
 
+    fn apply_serial_config(
+        raw: windows_sys::Win32::Foundation::HANDLE,
+        config: &Config,
+    ) -> io::Result<()> {
+        let mut dcb = DCB {
+            DCBlength: size_of::<DCB>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetCommState(raw, &mut dcb) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        configure(&mut dcb, config);
+        if unsafe {
+            SetCommState(raw, &dcb) == 0
+                || SetCommTimeouts(raw, &compute_timeouts(config.baudrate)) == 0
+        } {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     impl Serial {
         pub(super) fn new(name: &str, config: &Config) -> io::Result<Self> {
             let path: Vec<u16> = format!(r"\\.\{name}").encode_utf16().chain([0]).collect();
@@ -134,25 +219,13 @@ mod windows {
                 return Err(io::Error::last_os_error());
             }
             let file = unsafe { OwnedHandle::from_raw_handle(raw) };
-            let mut dcb = DCB {
-                DCBlength: size_of::<DCB>() as u32,
-                ..Default::default()
-            };
-            if unsafe { GetCommState(raw, &mut dcb) } == 0 {
-                return Err(io::Error::last_os_error());
+            if unsafe { SetupComm(raw, 131_072, 65_536) } == 0 {
+                eprintln!(
+                    "SetupComm warning for {name}: {}",
+                    io::Error::last_os_error()
+                );
             }
-            configure(&mut dcb, config);
-            // Drain queued bytes immediately, otherwise wait for only the first byte.
-            let timeouts = COMMTIMEOUTS {
-                ReadIntervalTimeout: u32::MAX,
-                ReadTotalTimeoutMultiplier: u32::MAX,
-                ReadTotalTimeoutConstant: 100,
-                WriteTotalTimeoutMultiplier: 0,
-                WriteTotalTimeoutConstant: 1000,
-            };
-            if unsafe { SetCommState(raw, &dcb) == 0 || SetCommTimeouts(raw, &timeouts) == 0 } {
-                return Err(io::Error::last_os_error());
-            }
+            apply_serial_config(raw, config)?;
             Ok(Self {
                 file,
                 rx: event()?,
@@ -163,6 +236,7 @@ mod windows {
         fn transfer(
             &self,
             event: &OwnedHandle,
+            write: Option<(Duration, &CancellationToken)>,
             start: impl FnOnce(*mut OVERLAPPED) -> i32,
         ) -> io::Result<usize> {
             let mut operation = OVERLAPPED {
@@ -173,6 +247,19 @@ mod windows {
                 let error = io::Error::last_os_error();
                 if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
                     return Err(error);
+                }
+            }
+            if let Some((timeout, cancel)) = write {
+                let start = std::time::Instant::now();
+                while unsafe { WaitForSingleObject(operation.hEvent, 100) }
+                    == windows_sys::Win32::Foundation::WAIT_TIMEOUT
+                {
+                    if cancel.is_cancelled() || start.elapsed() >= timeout {
+                        unsafe {
+                            CancelIoEx(self.file.as_raw_handle(), &operation);
+                        }
+                        break;
+                    }
                 }
             }
             // The buffer and OVERLAPPED stay alive until this specific transfer completes.
@@ -188,7 +275,7 @@ mod windows {
 
     impl Device for Serial {
         fn read(&self, bytes: &mut [u8]) -> io::Result<usize> {
-            self.transfer(&self.rx, |op| unsafe {
+            self.transfer(&self.rx, None, |op| unsafe {
                 ReadFile(
                     self.file.as_raw_handle(),
                     bytes.as_mut_ptr(),
@@ -199,8 +286,13 @@ mod windows {
             })
         }
 
-        fn write(&self, bytes: &[u8]) -> io::Result<usize> {
-            self.transfer(&self.tx, |op| unsafe {
+        fn write(
+            &self,
+            bytes: &[u8],
+            timeout: Duration,
+            cancel: &CancellationToken,
+        ) -> io::Result<usize> {
+            self.transfer(&self.tx, Some((timeout, cancel)), |op| unsafe {
                 WriteFile(
                     self.file.as_raw_handle(),
                     bytes.as_ptr(),
@@ -211,6 +303,20 @@ mod windows {
             })
         }
 
+        fn set_break(&self, active: bool) -> io::Result<()> {
+            let raw = self.file.as_raw_handle();
+            if unsafe {
+                if active {
+                    SetCommBreak(raw)
+                } else {
+                    ClearCommBreak(raw)
+                }
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
         fn cancel(&self) {
             unsafe {
                 CancelIoEx(self.file.as_raw_handle(), null());

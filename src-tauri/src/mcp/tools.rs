@@ -1,260 +1,203 @@
+use crate::config::serial_schema;
 use serde_json::{json, Value};
 use std::sync::LazyLock;
 
-// Require stable result fields only. Compatible services can add fields such as version_warning.
 fn object(properties: Value) -> Value {
     let required = properties.as_object().unwrap().keys().collect::<Vec<_>>();
-    json!({"type":"object", "properties":properties, "required":required})
+    json!({"type":"object","properties":properties,"required":required})
 }
-
-fn tool(
-    name: &str,
-    title: &str,
-    description: &str,
-    annotations: &Value,
-    properties: Value,
-    required: &[&str],
-    mut output: Value,
-) -> Value {
-    output["properties"]["version_warning"] = json!({
-        "type":"string", "description":"Present when the shared service runs a different compatible version."
-    });
-    json!({
-        "name":name, "title":title, "description":description, "annotations":annotations,
-        "inputSchema":{"type":"object", "properties":properties, "required":required, "additionalProperties":false},
-        "outputSchema":output
-    })
+fn array(items: Value) -> Value {
+    json!({"type":"array","items":items})
+}
+fn extend(mut target: Value, extra: Value) -> Value {
+    target
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    target
+}
+fn optional(mut schema: Value, props: Value) -> Value {
+    schema["properties"] = extend(schema["properties"].take(), props);
+    schema
 }
 
 pub(super) static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
-    let query = json!({"readOnlyHint":true, "openWorldHint":false});
-    let access = json!({"readOnlyHint":false, "destructiveHint":true, "idempotentHint":true, "openWorldHint":false});
-    let hardware = json!({"readOnlyHint":false, "destructiveHint":true, "idempotentHint":false, "openWorldHint":true});
-
     let string = json!({"type":"string"});
     let nullable = json!({"type":["string","null"]});
     let count = json!({"type":"integer","minimum":0});
+    let maybe_int = json!({"type":["integer","null"]});
     let flag = json!({"type":"boolean"});
+    let yes = json!({"type":"boolean","default":true});
+    let no = json!({"type":"boolean","default":false});
+    let range = |min: u64, max: u64, default: u64| json!({"type":"integer","minimum":min,"maximum":max,"default":default});
     let mode = json!({"type":"string","enum":["shared","locked"]});
-    let com = |description: &str| {
-        json!({
-            "type":"string", "pattern":"^[cC][oO][mM][1-9][0-9]{0,4}$", "description":description
-        })
-    };
-    let port = com("Managed Windows port from list_ports.open, e.g. COM6 (COM1 to COM65535). Verify the device before use.");
-
-    let config = object(json!({
-        "baudrate":count, "bytesize":count, "parity":string, "stopbits":{"type":"number"},
-        "flow_control":string, "dtr":flag, "rts":flag
-    }));
-    let owner = json!({"type":["string","null"],"description":"Exclusive writer ID, or null for shared writes."});
-    let status = object(json!({
-        "port":string, "connected":flag, "error":nullable, "config":config,
-        "input_mode":mode, "write_lock":owner,
-        "pending_writes":count, "write_in_progress":flag, "active_executions":count, "write_sequence":count,
-        "cursor_start":{"type":"string","description":"Oldest byte still in the live buffer."},
-        "cursor_end":{"type":"string","description":"Pass to read_output to wait for new bytes."},
-        "telnet":string, "terminal_clients":count,
-        "clients":{"type":"array","items":object(json!({"id":string,"address":string}))},
-        "log_path":string, "journal_dropped_events":count, "journal_error":nullable
-    }));
-    // Other operations also return a snapshot. Advertise just the fields relevant to each call.
-    let lock =
-        object(json!({"port":string, "input_mode":mode, "write_lock":owner, "connected":flag}));
-    let written = object(json!({
-        "port":string, "write_sequence":count,
-        "written":{"type":"integer","minimum":1,"maximum":65536,"description":"Bytes accepted by the serial driver."}
-    }));
-    let managed = json!({
-        "port":string, "connected":flag, "config":config, "telnet":string, "write_lock":owner, "cursor_end":string
-    });
-    let mut inventory = object(json!({
-        "available":{"type":"array","items":object(json!({"port":string,"description":string,"hwid":string}))},
-        "open":{"type":"array","items":object(managed.clone())}, "mcp_clients":{"type":"array","items":string},
-        "instance_id":string, "version":string, "log_directory":string, "default_log_directory":string,
-        "daily_logs":flag
-    }));
-    let mut opened = managed;
-    opened["created"] =
-        json!({"type":"boolean","description":"True for a new connection, false for reuse."});
-
-    // The 2.2.0 service omits log capacity and history paging fields.
-    inventory["properties"]["log_capacity_mib"] =
-        json!({"type":"integer","minimum":1,"maximum":128});
-    let mut history = object(json!({
-        "port":string,
-        "lines":{"type":"array","items":object(json!({"time":{"type":"string","format":"date-time"},"text":string}))},
-        "truncated":{"type":"boolean","description":"More matches exist or the result is incomplete."}
-    }));
-    history["properties"]["before"] = json!({"type":["string","null"],"description":"Token for older matches, null on the oldest page."});
-    history["properties"]["incomplete"] =
-        json!({"type":"boolean","description":"A log gap or a clipped line affects this page."});
-
-    let data = json!({"type":"string","contentEncoding":"base64","description":"Raw received bytes in standard Base64."});
-    let outcome = json!({
-        "type":"object",
-        "required":["outcome","cursor","input_mode","shared_output","warning","additional_writes_observed"],
-        "properties":{
-            "outcome":{"type":"string","enum":["matched","timeout","disconnected"]},
-            "cursor":{"type":"string","description":"Resume read_output after the last chunk, including any bytes past the match."},
-            "input_mode":mode, "shared_output":flag, "warning":string,
-            "additional_writes_observed":{"type":"integer","minimum":0,"description":"Later write attempts on the shared port during this call."},
-            "text":string, "base64":data,
-            "bytes_lost":{"type":"integer","minimum":0,"description":"Without capture, missing bytes plus any prefix trimmed from the 64 KiB tail."},
-            "received_bytes":count, "rx_gap_bytes":count, "saved_bytes":count, "preview_omitted_bytes":count,
-            "capture_path":{"type":["string","null"],"description":"Saved file relative to list_ports.log_directory, or null if no file was saved."},
-            "capture_error":nullable,
-            "capture_complete":{"type":"boolean","description":"All received bytes returned or saved without gaps, independent of outcome."},
-            "preview":object(json!({"head":string,"tail":string}))
+    let policy = json!({"type":"string","enum":["read_only","approve_write","shared","exclusive"]});
+    let port = json!({"type":"string","minLength":1,"description":"COM name or unique device profile alias or ID. Check the hardware before use."});
+    let encoding = json!({"type":"string","enum":["utf-8","gb18030","latin-1"],"default":"utf-8"});
+    let epoch =
+        json!({"type":"string","description":"Reject a stale operation after reopening the port."});
+    let decode = json!({"encoding":encoding,"strip_ansi":yes,"include_base64":no});
+    let config = serial_schema();
+    let client = object(json!({"id":string,"role":string,"name":string}));
+    let mut error = object(
+        json!({"code":string,"message":string,"retryable":flag,"details":{"type":"object"}}),
+    );
+    error["type"] = json!(["object", "null"]);
+    let active = object(
+        json!({"exec_id":string,"owner":string,"client_name":string,"command_preview":string,"started_at_ms":count}),
+    );
+    let managed = json!({"port":string,"connected":flag,"suspended":flag,"epoch":string,"config":config,"profile_alias":nullable,
+        "permission_policy":policy,"telnet":nullable,"raw_tcp":nullable,"cursor_end":string});
+    let status = object(extend(
+        managed.clone(),
+        json!({"error":error,"profile_id":nullable,"boot_id":count,"suspend_reason":nullable,
+        "input_mode":mode,"write_lock":nullable,"write_lock_name":nullable,"write_lock_expires_at_ms":maybe_int,
+        "cursor_start":string,"rx_bytes":count,"tx_bytes":count,"write_sequence":count,"pending_writes":count,
+        "write_in_progress":flag,"active_executions":array(active),"terminal_clients":count,"clients":array(client.clone()),
+        "log_path":string,"journal_dropped_events":count,"journal_error":error,"recent_alerts":object(json!({"errors":count,"warnings":count,"reboots":count}))}),
+    ));
+    let inventory = object(
+        json!({"protocol":{"const":2},"instance_id":string,"version":string,"log_directory":string,
+        "default_log_directory":string,"log_capacity_mib":count,"open":array(status.clone()),"mcp_clients":array(client),
+        "available":array(object(json!({"port":string,"description":string,"hwid":string})))}),
+    );
+    let lock = object(
+        json!({"port":string,"input_mode":mode,"write_lock":nullable,"expires_at_ms":maybe_int,"connected":flag}),
+    );
+    let written =
+        object(json!({"port":string,"written":count,"write_sequence":count,"cursor_end":string}));
+    let read = optional(
+        object(
+            json!({"port":string,"text":string,"cursor":string,"bytes_lost":count,"has_more":flag,"connected":flag,
+        "suspended":flag,"first_ts_ms":maybe_int,"last_ts_ms":maybe_int,"error":error}),
+        ),
+        json!({"base64":string}),
+    );
+    let line = object(
+        json!({"seq":count,"boot_id":count,"time":string,"ts_ms":{"type":"integer"},"kind":string,"source":string,
+        "client_name":nullable,"text":string,"soft_wrapped":flag,"meta":{"type":["object","null"]}}),
+    );
+    let history = object(
+        json!({"port":string,"lines":array(line),"before":nullable,"incomplete":flag,"truncated":flag}),
+    );
+    let time = json!({"type":["integer","string","null"]});
+    let search = json!({"keyword":{"type":"string","maxLength":256,"default":""},"regex":no,"sensitive":no,
+        "kinds":array(json!({"type":"string","enum":["all","rx","tx","tx_error","open","close","disconnect","suspend","resume","boot","marker","config_change","lock_change","security_reject"]})),
+        "source":nullable,"boot_id":maybe_int,"after":time,"before_time":time,"before":{"type":["string","null"],"pattern":"^v2:[A-Za-z0-9_-]+$","maxLength":256},
+        "encoding":encoding,"hex_view":no,"strip_ansi":yes,"limit":range(1,500,100)});
+    let outcome = optional(
+        object(
+            json!({"outcome":{"type":"string","enum":["matched","idle","timeout","disconnected","suspended","cancelled"]},
+        "matched_pattern":nullable,"cursor":string,"input_mode":mode,"shared_output":flag,"additional_writes_observed":count,"warning":string}),
+        ),
+        json!({"text":string,"base64":string,"bytes_lost":count,"received_bytes":count,"rx_gap_bytes":count,
+            "capture_id":nullable,"capture_path":nullable,"capture_abs_path":nullable,"capture_complete":flag,"capture_error":error,
+            "evicted_captures":array(string.clone()),"preview":object(json!({"head":string,"tail":string}))}),
+    );
+    let mut tools = Vec::new();
+    let mut add = |name: &str,
+                   description: &str,
+                   fields: Value,
+                   required: &[&str],
+                   mut output: Value| {
+        let read_only = matches!(
+            name,
+            "list_ports"
+                | "port_status"
+                | "read_output"
+                | "search_history"
+                | "wait_for"
+                | "read_capture"
+                | "search_capture"
+                | "get_screen_snapshot"
+                | "diff_boots"
+        );
+        let mut properties = fields;
+        let mut required = required.to_vec();
+        if name != "list_ports" {
+            properties["port"] = port.clone();
+            required.push("port");
         }
-    });
-
-    vec![
-        tool(
-            "list_ports", "List Windows serial ports",
-            "List Windows COM devices before opening a port. Returns available devices with hardware IDs, managed ports, MCP clients and log settings. \
-             Lists may be empty. This can start the local service without opening hardware. Use port_status to inspect one managed port.",
-            &query, json!({}), &[], inventory,
+        for (key, field) in properties.as_object_mut().unwrap() {
+            if field.get("description").is_none() {
+                field["description"] = json!(key.replace('_', " "));
+            }
+        }
+        output["properties"]["version_warning"] = string.clone();
+        tools.push(json!({"name":name,"title":name.replace('_'," "),"description":description,
+            "annotations":{"readOnlyHint":read_only,"destructiveHint":!read_only && name!="add_marker",
+                "idempotentHint":read_only || matches!(name,"lock_port"|"unlock_port"),"openWorldHint":!read_only},
+            "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},"outputSchema":output}));
+    };
+    let serial = config["properties"].clone();
+    add(
+        "list_ports",
+        "Discover available hardware and shared connections without opening a port.",
+        json!({"auto_start_service":yes}),
+        &[],
+        inventory,
+    );
+    add(
+        "open_port",
+        "Open or reuse a port. DTR and RTS may reset hardware. Conflicting settings are rejected.",
+        extend(
+            serial,
+            json!({"hwid":string,"profile":string,"apply_profile":yes,"permission_policy":policy,
+            "telnet_mode":{"enum":["disabled","read_only","shared"]},"raw_tcp":flag}),
         ),
-        tool(
-            "open_port", "Open or reuse a serial port",
-            "Open a shared Windows COM port after checking list_ports. A new connection starts logging and local Telnet without sending input. \
-             DTR/RTS may reset the device. Matching settings reuse the port. Conflicts fail without reconfiguration. \
-             Check connected even when created is false.",
-            &hardware,
-            json!({
-                "port":com("Requested Windows port from list_ports.available, e.g. COM6 (COM1 to COM65535). Check its hardware ID first."),
-                "baudrate":{"type":"integer","minimum":50,"maximum":4000000,"default":115200,
-                    "description":"Device line speed in baud. Match the board explicitly, even if the desktop uses a different default."},
-                "bytesize":{"type":"integer","minimum":5,"maximum":8,"default":8,
-                    "description":"Data bits per character, excluding parity and stop bits. Use 8 for 8N1."},
-                "parity":{"type":"string","enum":["N","E","O","M","S"],"default":"N",
-                    "description":"Use N for no parity, E for even, O for odd, M for mark or S for space."},
-                "stopbits":{"type":"number","enum":[1,1.5,2],"default":1,
-                    "description":"Stop bits per character. The adapter must support this combination with bytesize."},
-                "flow_control":{"type":"string","enum":["none","rtscts","xonxoff"],"default":"none",
-                    "description":"Choose none, hardware RTS/CTS handshaking or software XON/XOFF to match the device."},
-                "rts":{"type":"boolean","default":false,
-                    "description":"Assert Request To Send on open. Hardware flow control manages RTS automatically. A transition can reset the board."},
-                "dtr":{"type":"boolean","default":false,
-                    "description":"Assert Data Terminal Ready on open. A transition can reset or change the boot mode of some boards."}
-            }),
-            &["port"], object(opened),
-        ),
-        tool(
-            "port_status", "Inspect one managed serial port",
-            "Inspect one shared COM port before writing or closing. Returns connection, settings, clients, write lock, queue and cursors \
-             without sending or consuming bytes. Unmanaged ports return an error. Use list_ports for discovery or read_output with cursor_end for new data.",
-            &query, json!({"port":port}), &["port"], status,
-        ),
-        tool(
-            "read_output", "Read live serial output",
-            "Read live serial output from the shared 1 MiB buffer without advancing other readers. Works under a write lock. \
-             Continue with cursor while has_more is true. Check bytes_lost for gaps and use base64 across split characters. \
-             For saved logs or closed ports, use search_history.",
-            &query,
-            json!({
-                "port":port,
-                "cursor":{"type":["string","null"],
-                    "description":"Pass the cursor from read_output or execute, or port_status.cursor_end for new bytes only. Omit or pass null for the oldest retained byte. Discard after reopen."},
-                "max_bytes":{"type":"integer","minimum":1,"maximum":65536,"default":16384,
-                    "description":"Maximum raw bytes per page. A page may end inside a character."},
-                "wait_seconds":{"type":"number","minimum":0,"maximum":30,"default":0,
-                    "description":"At the live end, wait up to this many seconds for data or disconnection. Zero polls immediately. An empty page is valid."},
-                "encoding":{"type":"string","default":"utf-8",
-                    "description":"Decoder for text, e.g. utf-8, gb18030 or latin-1. Invalid sequences may become replacement characters. Raw base64 is unchanged."}
-            }),
-            &["port"],
-            object(json!({"port":string, "base64":data, "text":string, "cursor":string,
-                "bytes_lost":count, "has_more":flag, "connected":flag, "error":nullable})),
-        ),
-        tool(
-            "search_history", "Search saved serial output",
-            "Search saved serial output even after disconnect. Use read_output for live data. The newest page comes first, with lines in UTC chronological order. \
-             Follow before until null. Older services omit before and cannot page. Check incomplete for gaps or clipping.",
-            &query,
-            json!({
-                "port":com("Windows port that recorded the log, e.g. COM6 (COM1 to COM65535). It may be offline or reassigned."),
-                "keyword":{"type":"string","maxLength":256,"default":"",
-                    "description":"Case-insensitive literal substring of received text, e.g. watchdog. Omit or leave empty to browse all lines. Timestamps are excluded."},
-                "limit":{"type":"integer","minimum":1,"maximum":500,"default":100,
-                    "description":"Maximum matches per page. Each line is capped at 4,096 characters and the page at 65,536 characters."},
-                "before":{"type":"string","minLength":1,"maxLength":128,
-                    "description":"Omit on the first page. Reuse the returned token unchanged with the same port and keyword. Restart without it if log trimming invalidates the token."}
-            }),
-            &["port"], history,
-        ),
-        tool(
-            "send", "Write serial text",
-            "Write text once to an open COM port without adding a newline. Use send_bytes for binary data or execute to await a reply. \
-             Another session's lock rejects the write. Returns the byte count and write_sequence after the driver accepts the data. \
-             Failure may leave partial input. Never retry automatically.",
-            &hardware,
-            json!({
-                "port":port,
-                "text":{"type":"string","minLength":1,"maxLength":65536,
-                    "description":"Exact text to transmit, 1 to 65,536 encoded bytes. Include a line ending only if intended. Enter can execute pending input."},
-                "encoding":{"type":"string","default":"utf-8",
-                    "description":"Device character set, e.g. utf-8, ascii, latin-1 or gb18030. Unrepresentable text fails before writing."}
-            }),
-            &["port","text"], written.clone(),
-        ),
-        tool(
-            "send_bytes", "Write raw serial bytes",
-            "Decode Base64 and write the raw bytes once to an open COM port without appending a newline. Use send for text. \
-             Another session's lock rejects the write. Returns the byte count and write_sequence without waiting for a reply. \
-             Failure may leave a partial write. Never retry automatically.",
-            &hardware,
-            json!({
-                "port":port,
-                "base64_data":{"type":"string","contentEncoding":"base64","minLength":4,"maxLength":87384,
-                    "description":"Standard Base64 with required padding and no whitespace. Decoded length must be 1 to 65,536 bytes. AAE= represents the two bytes 00 01."}
-            }),
-            &["port","base64_data"], written,
-        ),
-        tool(
-            "execute", "Write a serial command and wait for a match",
-            "Send a serial command and wait for a literal marker. Returns outcome and shared output. Use send to skip waiting. \
-             Check port_status for locks and the terminal for unfinished input. Other sessions can trigger a match. \
-             Verify success separately. Timeout sends no interrupt. Never retry automatically.",
-            &hardware,
-            json!({
-                "port":port,
-                "text":{"type":"string","maxLength":65536,
-                    "description":"Command before the suffix. Together with newline it must encode to 1 to 65,536 bytes. An empty command can submit pending input."},
-                "expect":{"type":"string","minLength":1,"maxLength":2048,
-                    "description":"Case-sensitive literal marker to find in received bytes, e.g. a known prompt. Regex is unsupported. Echo can also match."},
-                "newline":{"type":"string","default":"\r","maxLength":65536,
-                    "description":"Suffix appended once to text. Defaults to carriage return. Use an empty string for no suffix or \\r\\n for CRLF."},
-                "encoding":{"type":"string","default":"utf-8",
-                    "description":"Codec for text, newline, expect and the decoded response, e.g. utf-8 or gb18030. Raw capture bytes are unchanged."},
-                "timeout":{"type":"number","minimum":0.1,"maximum":120,"default":10,
-                    "description":"Seconds to wait after the write. The outcome can be matched, timeout or disconnected. Output may still be returned in all three cases."},
-                "capture":{"type":"boolean","default":false,
-                    "description":"False returns the last 64 KiB. True returns up to 64 KiB inline and saves longer output locally with a preview (128 MiB per file). Check capture_complete and capture_error. Files may contain secrets."}
-            }),
-            &["port","text","expect"], outcome,
-        ),
-        tool(
-            "lock_port", "Reserve serial writes for this session",
-            "Reserve writes on an open COM port for this session. Other sessions can read but their writes are rejected. \
-             Competing locks or pending writes cause an error. Repeating your own lock is safe. Returns status with write_lock. \
-             Call unlock_port after the sequence. Disconnecting also releases the lock.",
-            &access, json!({"port":port}), &["port"], lock.clone(),
-        ),
-        tool(
-            "unlock_port", "Restore shared serial writes",
-            "Release this session's write lock after lock_port. The port stays open and rejected writes are never replayed. \
-             An unlocked port stays shared. Another owner's lock causes an error. Check write_lock in the returned status. \
-             Use port_status to inspect access without changing it.",
-            &access, json!({"port":port}), &["port"], lock,
-        ),
-        tool(
-            "close_port", "Close a shared serial port",
-            "Close an idle COM port for all sessions and return its name in closed. Confirm everyone is finished and check port_status first. \
-             Telnet clients, active execute calls, unfinished writes or another owner's lock prevent closure. \
-             Use unlock_port to share writes without disconnecting.",
-            &hardware, json!({"port":port}), &["port"], object(json!({"closed":string})),
-        ),
-    ]
+        &[],
+        object(extend(managed, json!({"created":flag}))),
+    );
+    add(
+        "port_status",
+        "Inspect hardware settings, client identities, locks and live cursors.",
+        json!({}),
+        &[],
+        status,
+    );
+    add("read_output","Read a live buffer page. Continue with cursor, check bytes_lost, and request Base64 for exact bytes.",
+        extend(decode.clone(),json!({"cursor":nullable,"max_bytes":range(1,65536,16384),"wait_seconds":{"type":"number","minimum":0,"maximum":30,"default":0},
+            "idle_ms":range(0,5000,0),"align_utf8":yes,"include_spans":no})),&[],read);
+    add(
+        "search_history",
+        "Search saved logs, including closed ports. Pass before unchanged for older pages.",
+        search,
+        &[],
+        history,
+    );
+    add("send","Write text and optional line ending once. Enter can execute pending input. Never retry uncertain writes.",
+        json!({"text":{"type":"string","maxLength":65536,"default":""},"newline":{"enum":["","\r","\n","\r\n"],"default":""},"encoding":encoding,"expected_epoch":epoch}),&[],written.clone());
+    add(
+        "send_bytes",
+        "Write exact Base64-decoded bytes once. No line ending is added.",
+        json!({"base64_data":{"type":"string","minLength":4,"maxLength":87384,"contentEncoding":"base64"},"expected_epoch":epoch}),
+        &["base64_data"],
+        written,
+    );
+    add("execute","Write once and watch shared RX. A match does not prove execution. Never retry automatically.",
+        extend(decode,json!({"text":{"type":"string","maxLength":65536},"newline":{"enum":["","\r","\n","\r\n"],"default":"\r"},
+            "expect":{"type":"string","minLength":1,"maxLength":2048},"timeout":{"type":"number","minimum":0.1,"maximum":120,"default":10},
+            "capture":no,"expected_epoch":epoch})),&["text","expect"],outcome);
+    add(
+        "lock_port",
+        "Reserve writes for this session. Other sessions can still read.",
+        json!({"ttl_seconds":range(10,3600,300),"expected_epoch":epoch}),
+        &[],
+        lock.clone(),
+    );
+    add(
+        "unlock_port",
+        "Release this session's write lock.",
+        json!({"expected_epoch":epoch}),
+        &[],
+        lock,
+    );
+    add(
+        "close_port",
+        "Close the physical port for all clients only if idle.",
+        json!({"expected_epoch":epoch}),
+        &[],
+        object(json!({"closed":string})),
+    );
+    tools
 });

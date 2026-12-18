@@ -1,12 +1,11 @@
-use super::Port;
-use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc, Mutex,
+use super::{ErrorCode::WriteLocked, Port, Request};
+use serde_json::json;
+use std::{io, net::Ipv4Addr, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    time::Instant,
 };
-use std::thread;
-use std::time::Duration;
 use uuid::Uuid;
 
 const IAC: u8 = 255;
@@ -17,125 +16,196 @@ const WONT: u8 = 252;
 const BINARY: u8 = 0;
 const ECHO: u8 = 1;
 const SGA: u8 = 3;
+const BREAK: u8 = 243;
+const HTTP: [&[u8]; 10] = [
+    b"GET ",
+    b"POST ",
+    b"PUT ",
+    b"DELETE ",
+    b"HEAD ",
+    b"OPTIONS ",
+    b"PATCH ",
+    b"CONNECT ",
+    b"TRACE ",
+    b"PRI * HTTP/",
+];
 
-pub(super) fn bind(name: &str) -> io::Result<TcpListener> {
-    let number = name[3..].parse::<u16>().unwrap();
-    let preferred = number.checked_add(2300).unwrap_or(0);
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, preferred))
-        .or_else(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))?;
-    listener.set_nonblocking(true)?;
-    Ok(listener)
+#[derive(Default)]
+struct CrossProtocolGuard {
+    pending: Vec<u8>,
+    deadline: Option<Instant>,
+    approved: bool,
 }
-
-pub(super) fn serve(port: Arc<Port>, listener: TcpListener, count: Arc<AtomicUsize>) {
-    while port.connected() {
-        let (mut stream, _) = match listener.accept() {
-            Ok(client) => client,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => {
-                thread::sleep(Duration::from_millis(25));
-                continue;
+impl CrossProtocolGuard {
+    fn release(&mut self) -> Vec<u8> {
+        self.approved = true;
+        self.deadline = None;
+        std::mem::take(&mut self.pending)
+    }
+    fn feed(&mut self, mut bytes: Vec<u8>) -> Option<Vec<u8>> {
+        if self.approved || bytes.is_empty() {
+            return Some(bytes);
+        }
+        self.deadline
+            .get_or_insert_with(|| Instant::now() + Duration::from_millis(150));
+        for (i, &b) in bytes.iter().enumerate() {
+            self.pending.push(b);
+            if HTTP.contains(&self.pending.as_slice()) {
+                return None;
             }
-        };
-        if stream.set_nonblocking(false).is_err()
-            || stream.set_nodelay(true).is_err()
-            || stream
-                .set_write_timeout(Some(Duration::from_secs(5)))
-                .is_err()
-        {
-            continue;
-        }
-        if count.fetch_add(1, Ordering::Relaxed) >= 128 {
-            count.fetch_sub(1, Ordering::Relaxed);
-            continue;
-        }
-        let owner = format!("human:{}", Uuid::new_v4().simple());
-        let Ok(socket) = stream.try_clone() else {
-            count.fetch_sub(1, Ordering::Relaxed);
-            continue;
-        };
-        let cursor = match port.add_client(&owner, socket) {
-            Ok(cursor) => cursor,
-            Err(e) => {
-                let _ = writeln!(stream, "[hub] {e}\r");
-                count.fetch_sub(1, Ordering::Relaxed);
-                continue;
+            if self.pending.len() == 16 || !HTTP.iter().any(|p| p.starts_with(&self.pending)) {
+                let mut data = self.release();
+                data.extend_from_slice(&bytes[i + 1..]);
+                return Some(data);
             }
-        };
-        let (p, id, active) = (port.clone(), owner.clone(), count.clone());
-        if thread::Builder::new()
-            .name(format!("{}-input", port.name))
-            .spawn(move || {
-                let _ = session(&p, &id, stream, cursor);
-                p.leave(&id);
-                active.fetch_sub(1, Ordering::Relaxed);
-            })
-            .is_err()
-        {
-            port.leave(&owner);
-            count.fetch_sub(1, Ordering::Relaxed);
         }
+        bytes.clear();
+        Some(bytes)
     }
 }
 
-fn session(port: &Port, id: &str, mut stream: TcpStream, mut cursor: u64) -> io::Result<()> {
-    stream.write_all(&[
-        IAC, WILL, ECHO, IAC, WILL, SGA, IAC, DO, SGA, IAC, WILL, BINARY, IAC, DO, BINARY,
-    ])?;
-    write!(stream,"\r\n[hub] Connected to {} in SHARED READ/WRITE mode.\r\n[hub] Input/output may mix. Write locks are managed in SerialDuo; no takeover keys.\r\n", port.name)?;
-    let writer = Mutex::new(stream.try_clone()?);
-    thread::scope(|scope| {
-        let output = thread::Builder::new()
-            .name(format!("{}-output", port.name))
-            .spawn_scoped(scope, || {
-                while let Ok(data) = port.read(Some(cursor), 16384, Duration::from_millis(250)) {
-                    cursor = data.next;
-                    let mut socket = writer.lock().unwrap();
-                    if data.lost > 0
-                        && write!(socket, "\r\n[hub] Lost {} buffered bytes.\r\n", data.lost)
-                            .is_err()
-                    {
-                        break;
-                    }
-                    if !data.bytes.is_empty() && socket.write_all(&escaped(data.bytes)).is_err() {
-                        break;
-                    }
-                    if !data.connected && !data.more {
-                        break;
-                    }
-                    if !port.has_client(id) {
-                        break;
-                    }
-                }
-                let _ = writer.lock().unwrap().shutdown(Shutdown::Both);
-            })?;
-        let mut decoder = Decoder::default();
-        let mut input = [0; 1024];
-        while let Ok(n) = stream.read(&mut input) {
-            if n == 0 {
-                break;
-            }
-            let (payload, replies) = decoder.feed(&input[..n]);
-            if !replies.is_empty() && writer.lock().unwrap().write_all(&replies).is_err() {
-                break;
-            }
-            if !payload.is_empty() {
-                if let Err(e) = port.write(id, &payload) {
-                    if write!(*writer.lock().unwrap(), "\r\n[hub] {e}\r\n").is_err()
-                        || e != super::port::LOCKED
-                    {
-                        // Never forward a trailing Enter from a paste after a partial write.
-                        break;
-                    }
-                }
-            }
-        }
-        port.leave(id);
-        let _ = output.join();
-        Ok(())
-    })
+pub(super) fn bind(preferred: u16) -> io::Result<TcpListener> {
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, preferred))
+        .or_else(|_| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))?;
+    listener.set_nonblocking(true)?;
+    TcpListener::from_std(listener)
 }
 
+pub(super) fn serve(
+    port: Arc<Port>,
+    listener: TcpListener,
+    raw: bool,
+    read_only: bool,
+    guard: bool,
+) {
+    tokio::spawn(async move {
+        loop {
+            let socket = tokio::select! {
+                _=port.stopped.cancelled()=>break,
+                res=listener.accept()=>match res{
+                    Ok((socket,_))=>socket,
+                    Err(_)=>{tokio::time::sleep(Duration::from_millis(100)).await;continue;}
+                }
+            };
+            let Ok(permit) = port.sessions.terminals.clone().try_acquire_owned() else {
+                continue;
+            };
+            let Ok(peer) = socket.peer_addr() else {
+                continue;
+            };
+            let role = if raw { "raw_tcp" } else { "telnet" };
+            let id = format!("{role}:{}", Uuid::new_v4().simple());
+            let stop = port.stopped.child_token();
+            let info = json!({"id":id,"role":role,"name":peer.to_string(),"address":peer.to_string(),"connected_at_ms":super::now()});
+            let Ok(cursor) = port.add_client(&id, info, stop.clone(), raw) else {
+                continue;
+            };
+            let port = port.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let request = Request {
+                    owner: id,
+                    id: 0,
+                    cancel: stop.clone(),
+                };
+                let _ = session(&port, &request, socket, cursor, raw, read_only, guard).await;
+                port.leave(&request.owner);
+            });
+        }
+    });
+}
+async fn session(
+    port: &Arc<Port>,
+    req: &Request,
+    mut socket: TcpStream,
+    mut cursor: u64,
+    raw: bool,
+    read_only: bool,
+    enabled: bool,
+) -> io::Result<()> {
+    socket.set_nodelay(true)?;
+    if !raw {
+        socket
+            .write_all(&[
+                IAC, WILL, ECHO, IAC, WILL, SGA, IAC, DO, SGA, IAC, WILL, BINARY, IAC, DO, BINARY,
+            ])
+            .await?;
+    }
+    let peer = socket.peer_addr()?.to_string();
+    let mut decoder = Decoder::default();
+    let mut guard = CrossProtocolGuard {
+        approved: !enabled,
+        ..Default::default()
+    };
+    let mut input = [0; 4096];
+    loop {
+        let mut breaks = Vec::new();
+        let deadline = guard.deadline;
+        let payload = tokio::select! {
+            _=req.cancel.cancelled()=>break,
+            _=async {if let Some(t)=deadline{tokio::time::sleep_until(t).await;}},if deadline.is_some()=>guard.release(),
+            data=port.read(cursor,16384,Duration::from_secs(3600),req,false)=>{
+                let Ok(chunk)=data else{break;};
+                cursor=chunk.next;
+                if !chunk.bytes.is_empty(){
+                    let bytes=if raw{chunk.bytes}else{escaped(chunk.bytes)};
+                    tokio::time::timeout(Duration::from_secs(5),socket.write_all(&bytes)).await.map_err(io::Error::other)??;
+                }
+                if !chunk.connected && !chunk.more{break;}
+                continue;
+            }
+            n=socket.read(&mut input)=>{
+                let n=n?;
+                if n==0{break;}
+                let data=if raw{input[..n].to_vec()}else{
+                    let (data,replies)=decoder.feed(&input[..n]);
+                    if !replies.is_empty(){socket.write_all(&replies).await?;}
+                    breaks=std::mem::take(&mut decoder.breaks);
+                    data
+                };
+                let count=guard.pending.len();
+                let Some(data)=guard.feed(data) else{port.reject(&peer,raw);break;};
+                for i in &mut breaks{*i=(*i+count).min(data.len());}
+                data
+            }
+        };
+        if read_only {
+            continue;
+        }
+        let mut from = 0;
+        let mut error = None;
+        for (index, to) in breaks.iter().copied().chain([payload.len()]).enumerate() {
+            if to > from {
+                if let Err(e) = port
+                    .write(req, "send_bytes", payload[from..to].to_vec(), None)
+                    .await
+                {
+                    error = Some(e);
+                    break;
+                }
+            }
+            if index < breaks.len() {
+                if let Err(e) = port.send_break(req, 250).await {
+                    error = Some(e);
+                    break;
+                }
+            }
+            from = to;
+        }
+        if let Some(e) = error {
+            if raw {
+                break;
+            }
+            socket
+                .write_all(format!("\r\n[hub] {e}\r\n").as_bytes())
+                .await?;
+            if e.code != WriteLocked {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
 fn escaped(bytes: Vec<u8>) -> Vec<u8> {
     if !bytes.contains(&IAC) {
         return bytes;
@@ -149,7 +219,6 @@ fn escaped(bytes: Vec<u8>) -> Vec<u8> {
     }
     out
 }
-
 #[derive(Clone, Copy, Default)]
 enum Mode {
     #[default]
@@ -159,13 +228,13 @@ enum Mode {
     Sub,
     SubCommand,
 }
-
 #[derive(Default)]
 struct Decoder {
     mode: Mode,
     after_cr: bool,
+    client_binary: bool,
+    breaks: Vec<usize>,
 }
-
 impl Decoder {
     fn feed(&mut self, input: &[u8]) -> (Vec<u8>, Vec<u8>) {
         let mut data = Vec::new();
@@ -174,17 +243,24 @@ impl Decoder {
             self.mode = match (self.mode, b) {
                 (Mode::Data, IAC) => Mode::Command,
                 (Mode::Data, _) | (Mode::Command, IAC) => {
-                    // CR LF and CR NUL can span TCP packets or Telnet options.
-                    if !(self.after_cr && matches!(b, b'\n' | 0)) {
+                    if self.client_binary || !(self.after_cr && matches!(b, b'\n' | 0)) {
                         data.push(b);
                     }
-                    self.after_cr = b == b'\r';
+                    self.after_cr = b == b'\r' && !self.client_binary;
                     Mode::Data
                 }
                 (Mode::Command, WILL | DO | WONT | DONT) => Mode::Option(b),
                 (Mode::Command, 250) => Mode::Sub,
+                (Mode::Command, BREAK) => {
+                    self.breaks.push(data.len());
+                    Mode::Data
+                }
                 (Mode::Command, _) => Mode::Data,
                 (Mode::Option(cmd), _) => {
+                    if b == BINARY && matches!(cmd, WILL | WONT) {
+                        self.client_binary = cmd == WILL;
+                        self.after_cr = false;
+                    }
                     if cmd == WILL && !matches!(b, BINARY | SGA) {
                         replies.extend([IAC, DONT, b]);
                     }
@@ -203,16 +279,32 @@ impl Decoder {
 }
 
 #[test]
-fn split_telnet_controls_do_not_leak_into_serial_input() {
-    let mut decoder = Decoder::default();
-    assert_eq!(decoder.feed(b"\n\0serial\r\xff").0, b"\n\0serial\r");
+fn http_prefixes_never_reach_serial() {
+    for method in HTTP {
+        let mut guard = CrossProtocolGuard::default();
+        for &b in &method[..method.len() - 1] {
+            assert_eq!(guard.feed(vec![b]), Some(vec![]));
+        }
+        assert!(guard.feed(vec![*method.last().unwrap()]).is_none());
+    }
+    let mut g = CrossProtocolGuard::default();
+    assert!(g.feed(b"G".to_vec()).unwrap().is_empty());
+    assert_eq!(g.feed(b"IT".to_vec()).unwrap(), b"GIT");
+}
+
+#[test]
+fn split_controls_binary_and_break() {
+    let mut d = Decoder::default();
+    assert_eq!(d.feed(b"\n\0serial\r\xff").0, b"\n\0serial\r");
     assert_eq!(
-        decoder.feed(&[WILL, 42, 0, IAC, 250, 24, 1, IAC]),
+        d.feed(&[WILL, 42, 0, IAC, 250, 24, 1, IAC]),
         (vec![], vec![IAC, DONT, 42])
     );
-    assert_eq!(
-        decoder.feed(&[240, IAC, IAC, b'\r', b'\n', 3]).0,
-        [IAC, b'\r', 3]
-    );
+    assert_eq!(d.feed(&[240, IAC, IAC, b'\r', b'\n', 3]).0, [IAC, b'\r', 3]);
+    d.feed(&[IAC, DO, BINARY, IAC, WILL, BINARY]);
+    assert_eq!(d.feed(b"\r\n\r\0\xff\xff\xff\xf3").0, b"\r\n\r\0\xff");
+    assert_eq!(d.breaks, [5]);
+    d.feed(&[IAC, WONT, BINARY]);
+    assert_eq!(d.feed(b"\r\n").0, b"\r");
     assert_eq!(escaped(vec![0, 255, 1]), [0, 255, 255, 1]);
 }

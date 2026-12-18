@@ -1,11 +1,28 @@
 use super::*;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::sync::LazyLock;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
 use std::thread;
+static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| crate::runtime().unwrap());
+fn request(owner: &str) -> Request {
+    Request {
+        owner: owner.into(),
+        id: 1,
+        cancel: CancellationToken::new(),
+    }
+}
+fn connect(hub: &Hub, id: &str) {
+    hub.connect(id, json!({"id":id,"name":id,"role":"mcp"}));
+}
+fn open(hub: &Hub, device: Arc<Memory>, args: Value) -> Result<Value> {
+    RUNTIME.block_on(hub.open(NAME, &args, &request("gui"), move |_, _| Ok(device)))
+}
+
 use std::time::{Duration, Instant};
 
 const NAME: &str = "COM65535";
@@ -19,12 +36,7 @@ struct Memory {
 
 impl Device for Memory {
     fn read(&self, data: &mut [u8]) -> io::Result<usize> {
-        match self
-            .rx
-            .lock()
-            .unwrap()
-            .recv_timeout(Duration::from_millis(10))
-        {
+        match self.rx.lock().recv_timeout(Duration::from_millis(10)) {
             Ok(message) => {
                 let bytes = message?;
                 data[..bytes.len()].copy_from_slice(&bytes);
@@ -34,9 +46,9 @@ impl Device for Memory {
         }
     }
 
-    fn write(&self, data: &[u8]) -> io::Result<usize> {
+    fn write(&self, data: &[u8], _: Duration, _: &CancellationToken) -> io::Result<usize> {
         wait(|| !self.blocked.load(Ordering::SeqCst));
-        self.writes.lock().unwrap().push(data.to_vec());
+        self.writes.lock().push(data.to_vec());
         Ok(data.len() - usize::from(self.partial.load(Ordering::SeqCst)))
     }
 }
@@ -62,7 +74,7 @@ struct Rig {
 impl Rig {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let hub = Hub::new(dir.path().to_owned(), 8);
+        let hub = Hub::new(dir.path().to_owned(), Shared::default());
         let (input, rx) = mpsc::channel();
         let device = Arc::new(Memory {
             rx: Mutex::new(rx),
@@ -71,11 +83,11 @@ impl Rig {
             partial: AtomicBool::new(false),
         });
         assert!(hub.idle());
-        let opened = hub.open(NAME, &json!({}), |_| Ok(device.clone())).unwrap();
+        let opened = open(&hub, device.clone(), json!({})).unwrap();
         assert_eq!(opened["created"], true);
         assert_eq!(
             opened["log_path"],
-            json!(dir.path().join(NAME).join("events.jsonl"))
+            json!(dir.path().join("logs").join(NAME).join("segments"))
         );
         assert!(!hub.idle());
         Self {
@@ -88,7 +100,10 @@ impl Rig {
 
     fn call(&self, owner: &str, op: &str, mut args: Value) -> Result<Value> {
         args["port"] = json!(NAME);
-        self.hub.call(owner, op, &args)
+        if matches!(op, "read_output" | "execute") {
+            args["include_base64"] = json!(true);
+        }
+        RUNTIME.block_on(self.hub.call(&request(owner), op, &args))
     }
 
     fn state(&self) -> Value {
@@ -120,7 +135,7 @@ impl Rig {
             self.device.blocked.store(false, Ordering::SeqCst);
             let result = pending.join().unwrap();
             assert_eq!(result["cursor"], self.state()["cursor_end"]);
-            assert_eq!(self.device.writes.lock().unwrap().concat(), b"dmesg\r");
+            assert_eq!(self.device.writes.lock().concat(), b"dmesg\r");
             result
         })
     }
@@ -129,7 +144,7 @@ impl Rig {
         let path = result["capture_path"].as_str().unwrap();
         assert!(path.starts_with("COM65535/captures/") && path.ends_with(".log"));
         assert_eq!(result["saved_bytes"], data.len());
-        assert!(std::fs::read(self.dir.path().join(path)).unwrap() == data);
+        assert!(std::fs::read(self.dir.path().join("logs").join(path)).unwrap() == data);
         assert!(result.get("text").is_none() && result.get("base64").is_none());
     }
 
@@ -138,7 +153,7 @@ impl Rig {
         stream
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
-        receive_until(&mut stream, b"no takeover keys.\r\n");
+        stream.read_exact(&mut [0; 15]).unwrap();
         stream
     }
 }
@@ -169,22 +184,21 @@ fn configuration_and_reuse_are_strict() {
         json!({"unknown":0}),
         json!([]),
     ] {
-        assert!(Config::parse(&json!({"config":bad})).is_err());
+        assert!(Config::parse(&json!({"config":bad}), &json!(Config::default())).is_err());
     }
     let rig = Rig::new();
     assert_eq!(
-        rig.hub.open(NAME, &json!({}), |_| panic!()).unwrap()["created"],
+        open(&rig.hub, rig.device.clone(), json!({})).unwrap()["created"],
         false
     );
-    assert!(rig
-        .hub
-        .open(NAME, &json!({"config":{"baudrate":9600}}), |_| panic!())
-        .is_err());
-    assert!(rig
-        .hub
-        .open(NAME, &json!({"hwid":""}), |_| panic!())
-        .is_err());
-    assert!(rig.device.writes.lock().unwrap().is_empty());
+    assert!(open(
+        &rig.hub,
+        rig.device.clone(),
+        json!({"config":{"baudrate":9600}})
+    )
+    .is_err());
+    assert!(open(&rig.hub, rig.device.clone(), json!({"hwid":""})).is_err());
+    assert!(rig.device.writes.lock().is_empty());
 }
 
 #[test]
@@ -228,9 +242,7 @@ fn independent_cursors_overflow_encoding_and_stale_operations() {
     rig.call("gui", "close_port", json!({"expected_epoch":epoch}))
         .unwrap();
     assert!(rig.hub.idle());
-    rig.hub
-        .open(NAME, &json!({}), |_| Ok(rig.device.clone()))
-        .unwrap();
+    open(&rig.hub, rig.device.clone(), json!({})).unwrap();
     assert!(rig
         .call("gui", "read_output", json!({"cursor":old}))
         .is_err());
@@ -239,7 +251,7 @@ fn independent_cursors_overflow_encoding_and_stale_operations() {
             .call("gui", op, json!({"expected_epoch":epoch,"text":"stale"}))
             .is_err());
     }
-    assert!(rig.device.writes.lock().unwrap().is_empty());
+    assert!(rig.device.writes.lock().is_empty());
     let text = "中文";
     assert_eq!(
         decode(&port::encode(text, "gb18030").unwrap(), "gb18030").unwrap(),
@@ -256,11 +268,18 @@ fn closing_the_port_flushes_raw_rx_and_tx_with_the_correct_source() {
         .call("gui", "read_output", json!({"wait_seconds":1}))
         .unwrap();
     assert_eq!(data["base64"], "/wA=");
-    rig.hub.connect("mcp:one");
+    connect(&rig.hub, "mcp:one");
     rig.call("mcp:one", "send", json!({"base64":"AP8="}))
         .unwrap();
     rig.call("gui", "close_port", json!({})).unwrap();
-    let log = std::fs::read_to_string(rig.dir.path().join(NAME).join("events.jsonl")).unwrap();
+    let log = std::fs::read_to_string(
+        rig.dir
+            .path()
+            .join("logs")
+            .join(NAME)
+            .join("segments/seg-0000000001.jsonl"),
+    )
+    .unwrap();
     let rows: Vec<Value> = log
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -278,7 +297,7 @@ fn closing_the_port_flushes_raw_rx_and_tx_with_the_correct_source() {
 fn shutdown_disconnects_telnet_and_interrupts_an_exclusive_execute() {
     let rig = Rig::new();
     let mut telnet = rig.client();
-    rig.hub.connect("mcp:a");
+    connect(&rig.hub, "mcp:a");
     rig.call("mcp:a", "lock_port", json!({})).unwrap();
     thread::scope(|scope| {
         let pending = scope.spawn(|| {
@@ -297,7 +316,14 @@ fn shutdown_disconnects_telnet_and_interrupts_an_exclusive_execute() {
     assert!(rig.hub.idle());
     assert_eq!(Arc::strong_count(&rig.device), 1);
     assert_eq!(telnet.read(&mut [0]).unwrap(), 0);
-    let log = std::fs::read_to_string(rig.dir.path().join(NAME).join("events.jsonl")).unwrap();
+    let log = std::fs::read_to_string(
+        rig.dir
+            .path()
+            .join("logs")
+            .join(NAME)
+            .join("segments/seg-0000000001.jsonl"),
+    )
+    .unwrap();
     let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
     assert_eq!(last["kind"], "close");
 }
@@ -305,8 +331,8 @@ fn shutdown_disconnects_telnet_and_interrupts_an_exclusive_execute() {
 #[test]
 fn mcp_exclusivity_does_not_block_readers_or_buffer_denied_writes() {
     let rig = Rig::new();
-    rig.hub.connect("mcp:a");
-    rig.hub.connect("mcp:b");
+    connect(&rig.hub, "mcp:a");
+    connect(&rig.hub, "mcp:b");
     assert!(rig
         .call("mcp:b", "lock_port", json!({"target":"mcp:a"}))
         .is_err());
@@ -334,7 +360,7 @@ fn mcp_exclusivity_does_not_block_readers_or_buffer_denied_writes() {
     assert!(rig.state()["write_lock"].is_null());
     rig.call("gui", "send", json!({"text":"open"})).unwrap();
     assert_eq!(
-        *rig.device.writes.lock().unwrap(),
+        *rig.device.writes.lock(),
         vec![vec![0, 255], b"open".to_vec()]
     );
 }
@@ -355,7 +381,10 @@ fn concurrent_execution_matches_shared_response_and_reports_other_writes() {
         wait(|| rig.state()["write_sequence"] == 1);
         let second = scope.spawn(run);
         wait(|| rig.state()["write_sequence"] == 2);
-        assert_eq!(rig.state()["active_executions"], 2);
+        assert_eq!(
+            rig.state()["active_executions"].as_array().unwrap().len(),
+            2
+        );
         assert!(rig.call("gui", "close_port", json!({})).is_err());
         rig.feed(b"rea");
         rig.feed(b"dy");
@@ -370,8 +399,12 @@ fn concurrent_execution_matches_shared_response_and_reports_other_writes() {
     assert!(rig
         .call("gui", "execute", json!({"text":"test","expect":"ready"}))
         .unwrap_err()
+        .message
         .contains("Partial"));
-    assert_eq!(rig.state()["active_executions"], 0);
+    assert_eq!(
+        rig.state()["active_executions"].as_array().unwrap().len(),
+        0
+    );
     rig.device.partial.store(false, Ordering::SeqCst);
     let result = rig
         .call(
@@ -382,8 +415,8 @@ fn concurrent_execution_matches_shared_response_and_reports_other_writes() {
         .unwrap();
     assert_eq!(result["outcome"], "timeout");
     assert_eq!(
-        rig.device.writes.lock().unwrap().concat(),
-        b"cmd\rcmd\rtest\rlast\r"
+        rig.device.writes.lock().concat(),
+        b"cmd\rcmd\rtest\r\rlast\r"
     );
 }
 
@@ -397,7 +430,7 @@ fn execute_keeps_the_legacy_tail_unless_capture_is_requested() {
             json!({"text":"cmd","expect":">","timeout":0.1,"capture":"true"})
         )
         .is_err());
-    assert!(rig.device.writes.lock().unwrap().is_empty());
+    assert!(rig.device.writes.lock().is_empty());
 
     let mut data = vec![b'x'; 70_462 - 6];
     data.extend_from_slice(b"msh />");
@@ -411,7 +444,13 @@ fn execute_keeps_the_legacy_tail_unless_capture_is_requested() {
         assert_eq!(result["bytes_lost"], 4_926);
         assert!(result.get("capture_path").is_none());
         assert!(STANDARD.decode(result["base64"].as_str().unwrap()).unwrap() == data[4_926..]);
-        assert!(!rig.dir.path().join(NAME).join("captures").exists());
+        assert!(!rig
+            .dir
+            .path()
+            .join("logs")
+            .join(NAME)
+            .join("captures")
+            .exists());
     }
 }
 
@@ -431,7 +470,13 @@ fn capture_spills_only_above_64k_and_matches_across_byte_boundaries() {
         assert_eq!(result["capture_complete"], true);
         assert_eq!(result.get("capture_error"), Some(&Value::Null));
         if len == 65_536 {
-            assert!(!rig.dir.path().join(NAME).join("captures").exists());
+            assert!(!rig
+                .dir
+                .path()
+                .join("logs")
+                .join(NAME)
+                .join("captures")
+                .exists());
             assert_eq!(result["preview_omitted_bytes"], 0);
             assert_eq!(result["saved_bytes"], 0);
             assert_eq!(result.get("capture_path"), Some(&Value::Null));
@@ -463,13 +508,13 @@ fn capture_reports_rx_overrun_and_storage_failure_separately() {
     rig.check_file(&gap, &data[17..]);
 
     let rig = Rig::new();
-    let blocked = rig.dir.path().join(NAME).join("captures");
+    let blocked = rig.dir.path().join("logs").join(NAME).join("captures");
     std::fs::write(&blocked, b"occupied").unwrap();
     let failure = rig.execute_buffered(&data[data.len() - 70_001..], args);
     assert_eq!(failure["outcome"], "matched");
     assert_eq!(failure["rx_gap_bytes"], 0);
     assert_eq!(failure["capture_complete"], false);
-    assert!(failure["capture_error"].is_string());
+    assert!(failure["capture_error"].is_object());
     assert!(failure["capture_path"].is_null());
     assert_eq!(failure["saved_bytes"], 0);
     assert_eq!(std::fs::read(blocked).unwrap(), b"occupied");
@@ -500,7 +545,7 @@ fn capture_retains_bytes_when_execution_times_out_or_disconnects() {
         assert_eq!(result["outcome"], outcome);
         assert_eq!(result["capture_complete"], true);
         assert_eq!(result["additional_writes_observed"], 1);
-        assert_eq!(rig.device.writes.lock().unwrap().concat(), b"cmd\rother");
+        assert_eq!(rig.device.writes.lock().concat(), b"cmd\rother");
         rig.check_file(&result, &data);
     }
 }
@@ -509,7 +554,7 @@ fn capture_retains_bytes_when_execution_times_out_or_disconnects() {
 fn cancelled_waiter_is_not_written_and_serial_rx_remains_live() {
     let rig = Rig::new();
     rig.device.blocked.store(true, Ordering::SeqCst);
-    rig.hub.connect("mcp:a");
+    connect(&rig.hub, "mcp:a");
     thread::scope(|scope| {
         let first = scope.spawn(|| rig.call("gui", "send", json!({"text":"first"})));
         wait(|| rig.state()["write_in_progress"] == true);
@@ -528,15 +573,16 @@ fn cancelled_waiter_is_not_written_and_serial_rx_remains_live() {
         rig.device.blocked.store(false, Ordering::SeqCst);
         assert!(first.join().unwrap().is_ok());
     });
-    assert_eq!(rig.device.writes.lock().unwrap().concat(), b"first");
+    assert_eq!(rig.device.writes.lock().concat(), b"first");
 }
 
 #[test]
 fn telnet_clients_observe_exclusive_writes_and_release_on_disconnect() {
     let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let number = occupied.local_addr().unwrap().port();
-    if number > 2300 {
-        let fallback = telnet::bind(&format!("COM{}", number - 2300)).unwrap();
+    {
+        let _rt = RUNTIME.enter();
+        let fallback = telnet::bind(number).unwrap();
         assert_ne!(number, fallback.local_addr().unwrap().port());
     }
     let rig = Rig::new();
@@ -565,7 +611,7 @@ fn telnet_clients_observe_exclusive_writes_and_release_on_disconnect() {
     rig.feed(&[0xff, b'o', b'k']);
     receive_until(&mut second, b"\xff\xffok");
     receive_until(&mut first, b"\xff\xffok");
-    wait(|| rig.device.writes.lock().unwrap().concat() == b"\nabc\r");
+    wait(|| rig.device.writes.lock().concat() == b"\nabc\r");
     assert!(rig
         .call("gui", "disconnect_client", json!({"client_id":id}))
         .is_err());
@@ -577,7 +623,7 @@ fn telnet_clients_observe_exclusive_writes_and_release_on_disconnect() {
     .unwrap();
     assert!(rig.state()["write_lock"].is_null());
     second.write_all(b"b\r\0").unwrap();
-    wait(|| rig.device.writes.lock().unwrap().concat() == b"\nabc\rb\r");
+    wait(|| rig.device.writes.lock().concat() == b"\nabc\rb\r");
     let other = rig.state()["clients"][0]["id"].clone();
     rig.call("gui", "lock_port", json!({"target":other}))
         .unwrap();
@@ -590,6 +636,219 @@ fn telnet_clients_observe_exclusive_writes_and_release_on_disconnect() {
     wait(|| rig.state()["connected"] == false);
     assert_eq!(rig.state()["terminal_clients"], 0);
     assert!(rig.state()["write_lock"].is_null());
-    assert_eq!(rig.state()["error"], "unplugged");
+    assert_eq!(rig.state()["error"]["details"]["os_error"], "unplugged");
     rig.call("gui", "close_port", json!({})).unwrap();
+}
+
+#[test]
+fn slow_open_does_not_block_another_port_and_limits_are_enforced() {
+    let rig = Rig::new();
+    let (start, entered) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    thread::scope(|scope| {
+        let pending = scope.spawn(|| {
+            RUNTIME.block_on(
+                rig.hub
+                    .open("COM2", &json!({}), &request("gui"), move |_, _| {
+                        start.send(()).unwrap();
+                        wait.recv_timeout(Duration::from_secs(4)).unwrap();
+                        Ok(Arc::new(device::Loopback::default()))
+                    }),
+            )
+        });
+        entered.recv().unwrap();
+        assert_eq!(rig.state()["connected"], true);
+        release.send(()).unwrap();
+        pending.join().unwrap().unwrap();
+    });
+    for i in 3..=33 {
+        let result = RUNTIME.block_on(rig.hub.open(
+            &format!("COM{i}"),
+            &json!({"telnet_mode":"disabled"}),
+            &request("gui"),
+            |_, _| Ok(Arc::new(device::Loopback::default())),
+        ));
+        if i == 33 {
+            assert_eq!(result.unwrap_err().details["limit"], 32);
+        } else {
+            result.unwrap();
+        }
+    }
+    let peers = (0..16).map(|_| rig.client()).collect::<Vec<_>>();
+    let port = rig.hub.get(NAME).unwrap();
+    assert_eq!(
+        port.add_client("excess", json!({}), CancellationToken::new(), false)
+            .unwrap_err()
+            .code,
+        ErrorCode::TooManyClients
+    );
+    assert_eq!(rig.hub.sessions.terminals.available_permits(), 112);
+    let _rest = rig
+        .hub
+        .sessions
+        .terminals
+        .clone()
+        .try_acquire_many_owned(112)
+        .unwrap();
+    assert!(rig.hub.sessions.terminals.try_acquire().is_err());
+    drop(peers);
+}
+
+#[test]
+fn telnet_and_raw_http_are_rejected_before_writing_and_logged() {
+    let rig = Rig::new();
+    rig.call("gui", "close_port", json!({})).unwrap();
+    let state = open(&rig.hub, rig.device.clone(), json!({"raw_tcp":true})).unwrap();
+    for endpoint in ["telnet", "raw_tcp"] {
+        for prefix in [
+            "GET ",
+            "POST ",
+            "PATCH ",
+            "PUT ",
+            "DELETE ",
+            "HEAD ",
+            "OPTIONS ",
+            "TRACE ",
+            "CONNECT ",
+            "PRI * HTTP/",
+        ] {
+            let mut peer = TcpStream::connect(state[endpoint].as_str().unwrap()).unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            if endpoint == "telnet" {
+                peer.read_exact(&mut [0; 15]).unwrap();
+                peer.write_all(&[255, 251, 0]).unwrap();
+            }
+            peer.write_all(&prefix.as_bytes()[..1]).unwrap();
+            peer.write_all(format!("{} HTTP/1.1\r\n\r\nreboot\r\n", &prefix[1..]).as_bytes())
+                .unwrap();
+            let result = peer.read(&mut [0]);
+            assert!(matches!(result, Ok(0)) || result.is_err());
+        }
+    }
+    assert!(rig.device.writes.lock().is_empty());
+    let log = rig
+        .call(
+            "gui",
+            "search_history",
+            json!({"kinds":["security_reject"]}),
+        )
+        .unwrap();
+    assert_eq!(log["lines"].as_array().unwrap().len(), 20);
+    rig.feed(b"past");
+    wait(|| rig.state()["rx_bytes"] == 4);
+    let mut peer = TcpStream::connect(state["raw_tcp"].as_str().unwrap()).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    peer.write_all(b"\xff\r\n\0").unwrap();
+    wait(|| rig.device.writes.lock().concat() == b"\xff\r\n\0");
+    rig.feed(b"\xff\xffAB");
+    let mut bytes = [0; 4];
+    peer.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"\xff\xffAB");
+    let mut telnet = rig.client();
+    telnet
+        .write_all(b"\xff\xfb\0\xff\xfd\0\r\n\r\0\xff\xff\xff\xf3")
+        .unwrap();
+    wait(|| rig.state()["boot_id"] == 3);
+    assert_eq!(rig.device.writes.lock().concat(), b"\xff\r\n\0\r\n\r\0\xff");
+}
+
+#[test]
+fn partial_write_is_audited_without_success_and_reports_precise_count() {
+    let rig = Rig::new();
+    rig.device.partial.store(true, Ordering::Release);
+    let e = rig
+        .call("gui", "send", json!({"text":"12345"}))
+        .unwrap_err();
+    assert_eq!(e.code, PartialWrite);
+    assert_eq!(e.details["bytes_written"], 4);
+    assert_eq!(e.details["total_bytes"], 5);
+    let log = rig
+        .call("gui", "search_history", json!({"kinds":["tx","tx_error"]}))
+        .unwrap();
+    assert_eq!(log["lines"].as_array().unwrap().len(), 1);
+    assert_eq!(log["lines"][0]["text"], "1234");
+    assert_eq!(log["lines"][0]["meta"]["code"], "PARTIAL_WRITE");
+    for baud in [50, 9600, 115200, 1500000, 4000000] {
+        for len in [1, 16384, 65536] {
+            assert!(port::wire_time(len, baud).as_millis() >= 5000);
+            assert!(
+                port::wire_time(len, baud).as_millis() >= len as u128 * 15000 / baud as u128 + 3000
+            );
+        }
+    }
+}
+
+#[test]
+fn queue_is_bounded_and_cancelled_waiters_never_reach_the_driver() {
+    let rig = Rig::new();
+    rig.device.blocked.store(true, Ordering::Release);
+    let port = rig.hub.get(NAME).unwrap();
+    let write = |cancel: CancellationToken| {
+        let p = port.clone();
+        RUNTIME.spawn(async move {
+            let req = Request {
+                owner: "gui".into(),
+                id: 42,
+                cancel,
+            };
+            p.write(&req, "send", vec![1], None).await
+        })
+    };
+    let first = write(CancellationToken::new());
+    wait(|| rig.state()["write_in_progress"] == true);
+    let cancel = CancellationToken::new();
+    let queue = (0..64).map(|_| write(cancel.clone())).collect::<Vec<_>>();
+    wait(|| rig.state()["pending_writes"] == 64);
+    let err = rig
+        .call("gui", "send", json!({"text":"blocked"}))
+        .unwrap_err();
+    assert_eq!(err.code, WriteQueueFull);
+    cancel.cancel();
+    for task in queue {
+        assert_eq!(
+            RUNTIME.block_on(task).unwrap().unwrap_err().code,
+            OperationCancelled
+        );
+    }
+    rig.device.blocked.store(false, Ordering::Release);
+    RUNTIME.block_on(first).unwrap().unwrap();
+    assert_eq!(rig.device.writes.lock().len(), 1);
+}
+
+#[test]
+fn short_writes_continue_until_all_bytes_are_accepted() {
+    struct Fragments(Mutex<Vec<u8>>);
+    impl Device for Fragments {
+        fn read(&self, _: &mut [u8]) -> io::Result<usize> {
+            thread::sleep(Duration::from_millis(1));
+            Ok(0)
+        }
+        fn write(&self, data: &[u8], _: Duration, _: &CancellationToken) -> io::Result<usize> {
+            let count = data.len().min(31);
+            self.0.lock().extend_from_slice(&data[..count]);
+            Ok(count)
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = Hub::new(tmp.path().into(), Shared::default());
+    let device = Arc::new(Fragments(Mutex::default()));
+    let copy = device.clone();
+    RUNTIME
+        .block_on(hub.open(
+            NAME,
+            &json!({"baudrate":50}),
+            &request("gui"),
+            move |_, _| Ok(copy),
+        ))
+        .unwrap();
+    let data = (0..=255).cycle().take(65536).collect::<Vec<u8>>();
+    let out = RUNTIME
+        .block_on(hub.call(
+            &request("gui"),
+            "send_bytes",
+            &json!({"port":NAME,"base64_data":STANDARD.encode(&data)}),
+        ))
+        .unwrap();
+    assert_eq!(out["written"], 65536);
+    assert_eq!(*device.0.lock(), data);
 }

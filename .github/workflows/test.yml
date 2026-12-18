@@ -7,14 +7,27 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
-      - run: ./scripts/portable.ps1 -Cli
-      - run: cargo test --locked --release --no-default-features --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml
       - uses: actions/setup-node@v6
         with:
           node-version: 24
           cache: npm
       - run: npm ci
       - run: npm test
+      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+      - run: cargo clippy --locked --all-targets --manifest-path src-tauri/Cargo.toml -- -D warnings
+      - run: cargo test --locked --no-default-features --manifest-path src-tauri/Cargo.toml
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - run: cargo test --locked --no-default-features --features headless-gui-subsystem --manifest-path src-tauri/Cargo.toml
+      - run: ./scripts/portable.ps1 -Cli
+      - run: ./scripts/mcpb.ps1
       - run: npm run portable
-      - run: cargo test --locked --release --features custom-protocol --manifest-path src-tauri/Cargo.toml
+      - run: cargo test --locked --features custom-protocol --manifest-path src-tauri/Cargo.toml
       - run: node --test tests/portable.test.mjs tests/cli.test.mjs
+        env:
+          SERIALDUO_DESKTOP_EXE: portable/SerialDuo/SerialDuo.exe
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config
+      - run: cargo test --locked --no-default-features --manifest-path src-tauri/Cargo.toml

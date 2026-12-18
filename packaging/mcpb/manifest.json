@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "serialduo",
   "display_name": "SerialDuo",
-  "version": "2.2.2",
+  "version": "3.0.0",
   "description": "Share one Windows COM port between your terminal, Telnet clients and AI assistants over MCP.",
   "long_description": "SerialDuo opens a Windows COM port once in a local service and shares it between the desktop terminal, local Telnet clients such as WindTerm, and AI assistants over MCP. Each session reads at its own pace, saved history stays searchable after disconnect, and write access can be handed off exclusively to one session.\n\nThis bundle includes SerialDuo for Windows x64. It starts the service on demand and shares it with compatible copies of SerialDuo running under the same Windows account.",
   "author": { "name": "Eicooool", "url": "https://github.com/Eicooool" },
@@ -12,9 +12,9 @@
   "keywords": ["serial-port", "uart", "embedded", "mcp", "windows", "telnet"],
   "server": {
     "type": "binary",
-    "entry_point": "server/SerialDuo.exe",
+    "entry_point": "server/serialduo-mcp.exe",
     "mcp_config": {
-      "command": "${__dirname}/server/SerialDuo.exe",
+      "command": "${__dirname}/server/serialduo-mcp.exe",
       "args": ["mcp"]
     }
   },

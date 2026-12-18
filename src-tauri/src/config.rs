@@ -1,36 +1,57 @@
-use crate::{err, Result};
+use crate::{err, hub::schema::validate, Result};
 use serde_json::{json, Value};
 use std::{
-    fs,
+    collections::BTreeSet,
+    env, fs,
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
-#[cfg(all(windows, any(feature = "desktop", test)))]
-use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
 
-#[cfg(feature = "desktop")]
 pub fn home() -> Result<PathBuf> {
-    let root = std::env::current_exe().map_err(err)?;
-    Ok(root.parent().ok_or("无法确定程序目录")?.to_owned())
+    env::current_exe()
+        .map_err(err)?
+        .parent()
+        .map(Path::to_owned)
+        .ok_or("Cannot locate executable directory".into())
 }
 
 pub fn user_home() -> Result<PathBuf> {
-    let root = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("未设置 LOCALAPPDATA")?);
+    let exe = home()?;
+    let root = if let Some(path) = env::var_os("SERIALDUO_HOME") {
+        PathBuf::from(path)
+    } else if exe.join(".portable").is_file()
+        && exe.join(".portable").metadata().map_err(err)?.len() == 0
+    {
+        exe.join("data")
+    } else if let Some(local) = env::var_os("LOCALAPPDATA") {
+        PathBuf::from(local).join("SerialDuo")
+    } else {
+        #[cfg(windows)]
+        return Err("LOCALAPPDATA is not set".into());
+        #[cfg(not(windows))]
+        PathBuf::from(env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or(
+            PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?).join(".local/share"),
+        ))
+        .join("serialduo")
+    };
     if !root.is_absolute() {
-        return Err("LOCALAPPDATA 必须是绝对路径".into());
+        return Err("Data directory must be absolute".into());
     }
-    Ok(root.join("SerialDuo"))
+    Ok(root)
 }
 
 pub fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_atomic(path, |file| file.write_all(bytes))
 }
-
 pub fn write_atomic(
     path: &Path,
     write: impl FnOnce(&mut fs::File) -> io::Result<()>,
 ) -> io::Result<()> {
-    let parent = path.parent().unwrap_or(Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     write(temp.as_file_mut())?;
@@ -39,361 +60,607 @@ pub fn write_atomic(
     Ok(())
 }
 
-#[cfg(any(feature = "desktop", test))]
-const PORT_KEYS: &[&str] = &["aliases", "pins", "top", "configs", "baud"];
-#[cfg(any(feature = "desktop", test))]
-const DEFAULTS: &str = r#"{
-    "defaults":{"baudrate":115200,"bytesize":8,"parity":"N","stopbits":1,"flow_control":"none","rts":false,"dtr":false},
-    "language":"zh-CN","theme":"light",
-    "encoding":"utf-8","font_size":13,"tray":false,"reconnect":false,
-    "error_words":["ERROR"],"warning_words":["WARN"],
-    "pins":[],"top":[],"aliases":{},"configs":{},
-    "baud":{"COM6":1500000,"COM9":1500000,"COM10":1500000,"COM11":1500000},
-    "presets":["","",""]
-}"#;
-
-#[cfg(any(feature = "desktop", test))]
-fn filename(key: &str) -> &'static str {
-    if PORT_KEYS.contains(&key) {
-        "ports.json"
-    } else if key == "presets" {
-        "commands.json"
-    } else if matches!(key, "directory" | "log_capacity_mib") {
-        "logging.json"
-    } else {
-        "settings.json"
-    }
+pub static PROFILE_SCHEMA: LazyLock<Value> =
+    LazyLock::new(|| serde_json::from_str(include_str!("hub/profiles.schema.json")).unwrap());
+pub fn serial_schema() -> &'static Value {
+    &PROFILE_SCHEMA["properties"]["profiles"]["items"]["properties"]["serial"]
 }
 
-#[cfg(any(feature = "desktop", test))]
-fn supported_ui_choice(key: &str, value: &Value) -> bool {
-    match key {
-        "language" => matches!(value.as_str(), Some("zh-CN" | "en")),
-        "theme" => matches!(value.as_str(), Some("light" | "dark" | "system")),
-        _ => true,
-    }
+#[derive(Clone, Debug)]
+pub struct LogConfig {
+    pub root: PathBuf,
+    pub capacity: u64,
+    pub segment: u64,
+    pub quota: u64,
+    pub lru: bool,
 }
 
-#[cfg(any(feature = "desktop", test))]
-fn initial_language(ui_language: u16) -> &'static str {
-    match ui_language {
-        0x0004 | 0x0804 | 0x1004 => "zh-CN", // zh-Hans, zh-CN, zh-SG
-        _ => "en",
-    }
+#[derive(Clone, Debug)]
+pub struct Shared {
+    pub settings: Value,
+    pub profiles: Value,
+    pub logging: Value,
+    pub commands: Value,
 }
-
-fn read_logging(shared: &Path) -> Result<Value> {
-    let mut logs: Value = match fs::read(shared.join("config/logging.json")) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("logging.json: {e}")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Ok(json!({"directory": "", "daily": false}))
+impl Default for Shared {
+    fn default() -> Self {
+        Self {
+            settings: serde_json::from_str(
+                r#"{
+  "version": 3,
+  "defaults": {
+    "baudrate": 115200,
+    "bytesize": 8,
+    "parity": "N",
+    "stopbits": 1,
+    "flow_control": "none",
+    "dtr": false,
+    "rts": false
+  },
+  "language": "zh-CN",
+  "theme": "system",
+  "shortcut_scheme": "terminal_first",
+  "encoding": "utf-8",
+  "font_size": 13,
+  "tray": false,
+  "tray_quit_behavior": "ask",
+  "default_permission_policy": "shared",
+  "dangerous_command_patterns": [
+    "(?i)\\b(flash_erase|mkfs|dd\\s+if=|rm\\s+-rf\\s+/|format|erase_all)\\b"
+  ],
+  "approval_timeout_seconds": 30,
+  "lock_ttl_seconds": 300,
+  "idle_shutdown_seconds": 600,
+  "error_words": [
+    "ERROR",
+    "PANIC",
+    "ASSERT",
+    "FATAL"
+  ],
+  "warning_words": [
+    "WARN",
+    "WARNING"
+  ]
+}"#,
+            )
+            .unwrap(),
+            logging: json!({"version":3,"directory":"","log_capacity_mib":32,"segment_size_mib":4,"capture_quota_mib":512,"capture_eviction":"lru"}),
+            profiles: json!({"version":3,"profiles":[]}),
+            commands: json!({"version":3,"commands":[]}),
         }
-        Err(e) => Err(err(e)),
-    }?;
-    if logs.get("log_capacity_mib").is_none() && logs["daily"].is_boolean() {
-        logs["log_capacity_mib"] = json!(8);
     }
-    Ok(logs)
 }
 
-fn logging_options(p: &Value) -> Result<(&str, u64)> {
-    let path = p["directory"].as_str().ok_or("日志目录格式错误")?;
-    if !path.is_empty() && !Path::new(path).is_absolute() {
-        return Err("日志目录必须是绝对路径".into());
-    }
-    let capacity = p["log_capacity_mib"]
-        .as_u64()
-        .filter(|n| (1..=128).contains(n))
-        .ok_or("日志容量必须是 1 到 128 之间的整数（MiB）")?;
-    Ok((path, capacity))
+fn object_schema(properties: Value) -> Value {
+    let keys = properties.as_object().unwrap().keys().collect::<Vec<_>>();
+    json!({"type":"object","required":keys,"properties":properties,"additionalProperties":false})
 }
 
-pub fn logging(shared: &Path) -> Result<(PathBuf, u64)> {
-    let data = read_logging(shared)?;
-    let (path, capacity) = logging_options(&data)?;
-    let dir = if path.is_empty() {
-        shared.join("logs")
-    } else {
-        PathBuf::from(path)
-    };
-    Ok((dir, capacity))
-}
-
-#[cfg(any(feature = "desktop", test))]
-pub fn read(dir: &Path, shared: &Path) -> Result<Value> {
-    let mut prefs: Value = serde_json::from_str(DEFAULTS).unwrap();
-    for file in ["settings.json", "ports.json", "commands.json"] {
-        let path = dir.join("config").join(file);
-        match fs::read(&path) {
-            Ok(bytes) => {
-                let data: Value =
-                    serde_json::from_slice(&bytes).map_err(|e| format!("{file}: {e}"))?;
-                for (key, val) in data.as_object().ok_or("配置文件格式错误")? {
-                    if filename(key) == file
-                        && prefs.get(key).is_some()
-                        && supported_ui_choice(key, val)
-                    {
-                        prefs[key] = val.clone();
-                    }
-                }
+fn fill(schema: &Value, v: &mut Value) {
+    if let Some(obj) = v.as_object_mut() {
+        for (k, spec) in schema["properties"].as_object().into_iter().flatten() {
+            if let Some(d) = spec.get("default") {
+                obj.entry(k).or_insert_with(|| d.clone());
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if file == "settings.json" {
-                    #[cfg(windows)]
-                    let id = unsafe { GetUserDefaultUILanguage() };
-                    #[cfg(not(windows))]
-                    let id = 0;
-                    prefs["language"] = json!(initial_language(id));
-                }
+            if let Some(child) = obj.get_mut(k) {
+                fill(spec, child);
             }
-            Err(e) => return Err(err(e)),
+        }
+    } else if let Some(items) = v.as_array_mut() {
+        for item in items {
+            fill(&schema["items"], item);
         }
     }
-    let logs = read_logging(shared)?;
-    prefs["directory"] = logs["directory"].clone();
-    prefs["log_capacity_mib"] = logs["log_capacity_mib"].clone();
-    validate(&prefs)?;
-    Ok(prefs)
 }
 
-#[cfg(any(feature = "desktop", test))]
-fn validate(p: &Value) -> Result<()> {
-    let defaults: Value = serde_json::from_str(DEFAULTS).unwrap();
-    for (k, v) in defaults.as_object().unwrap() {
-        if std::mem::discriminant(&p[k]) != std::mem::discriminant(v)
-            || !supported_ui_choice(k, &p[k])
-        {
-            return Err(format!("设置项 {k} 格式错误"));
+impl Shared {
+    pub fn logs(&self, root: &Path) -> LogConfig {
+        let v = &self.logging;
+        let capacity = v["log_capacity_mib"].as_u64().unwrap() << 20;
+        let path = v["directory"].as_str().unwrap();
+        LogConfig {
+            root: if path.is_empty() {
+                root.join("logs")
+            } else {
+                PathBuf::from(path)
+            },
+            capacity,
+            segment: (v["segment_size_mib"].as_u64().unwrap() << 20)
+                .clamp(256 << 10, 16 << 20)
+                .min(capacity / 2),
+            quota: v["capture_quota_mib"].as_u64().unwrap() << 20,
+            lru: v["capture_eviction"] == "lru",
         }
     }
-    logging_options(p)?;
-    if !matches!(
-        p["encoding"].as_str(),
-        Some("utf-8" | "latin-1" | "gb18030")
-    ) || !matches!(p["font_size"].as_u64(), Some(10..=24))
-    {
-        return Err("编码或终端字号错误".into());
+    pub fn devices(&self) -> &[Value] {
+        self.profiles["profiles"].as_array().unwrap()
     }
-    for key in ["pins", "top", "error_words", "warning_words", "presets"] {
-        if p[key]
+
+    fn validate(&mut self) -> Result<()> {
+        let range = |lo: u64, hi: u64| json!({"type":"integer","minimum":lo,"maximum":hi});
+        let strings = json!({"type":"array","items":{"type":"string"}});
+        let profile = &PROFILE_SCHEMA["properties"]["profiles"]["items"]["properties"];
+        let settings = object_schema(json!({
+            "version":{"const":3},"defaults":serial_schema(),"language":{"enum":["zh-CN","en"]},
+            "theme":{"enum":["light","dark","system"]},"shortcut_scheme":{"enum":["terminal_first","legacy"]},
+            "encoding":profile["encoding"],"font_size":range(10,24),"tray":{"type":"boolean"},
+            "tray_quit_behavior":{"enum":["ask","close_window_keep_service","stop_if_idle","force_stop"]},
+            "default_permission_policy":{"enum":["read_only","approve_write","shared","exclusive"]},
+            "dangerous_command_patterns":strings,"approval_timeout_seconds":range(10,300),
+            "lock_ttl_seconds":range(10,3600),"idle_shutdown_seconds":range(0,86400),
+            "error_words":strings,"warning_words":strings
+        }));
+        let logs = object_schema(json!({"version":{"const":3},"directory":{"type":"string"},
+            "log_capacity_mib":range(1,1024),"segment_size_mib":range(1,16),"capture_quota_mib":range(64,4096),
+            "capture_eviction":{"enum":["lru","reject"]}}));
+        let cmd = object_schema(json!({"id":{"type":"string"},"name":{"type":"string"},
+            "profile_id":{"type":["null","string"]},"payload":{"type":"string"},"format":{"enum":["text","hex"]},
+            "newline":profile["line_ending"],"send_immediately":{"type":"boolean"},"delay_ms":range(0,5000),"tags":strings}));
+        let commands =
+            object_schema(json!({"version":{"const":3},"commands":{"type":"array","items":cmd}}));
+        for (name, schema, value) in [
+            ("settings", &settings, &self.settings),
+            ("logging", &logs, &self.logging),
+            ("profiles", &*PROFILE_SCHEMA, &self.profiles),
+            ("commands", &commands, &self.commands),
+        ] {
+            validate(schema, value, name).map_err(|e| format!("{name}.json: {e}"))?;
+        }
+        let path = self.logging["directory"].as_str().unwrap();
+        if !path.is_empty() && !Path::new(path).is_absolute() {
+            return Err("Log directory must be absolute".into());
+        }
+        for pat in self.settings["dangerous_command_patterns"]
             .as_array()
             .unwrap()
-            .iter()
-            .any(|item| !item.is_string())
         {
-            return Err(format!("设置项 {key} 格式错误"));
+            regex::Regex::new(pat.as_str().unwrap()).map_err(err)?;
         }
-    }
-    for cfg in std::iter::once(&p["defaults"]).chain(p["configs"].as_object().unwrap().values()) {
-        crate::hub::Config::parse(&json!({"config":cfg}))?;
-        if defaults["defaults"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .any(|k| cfg.get(k).is_none())
-        {
-            return Err("串口参数不完整".into());
-        }
-    }
-    if p["baud"]
-        .as_object()
-        .unwrap()
-        .values()
-        .any(|v| !matches!(v.as_u64(), Some(50..=4_000_000)))
-        || p["aliases"]
-            .as_object()
-            .unwrap()
-            .values()
-            .any(|v| !v.is_string())
-    {
-        return Err("波特率或别名格式无效".into());
-    }
-    Ok(())
-}
-
-#[cfg(any(feature = "desktop", test))]
-pub fn save(dir: &Path, shared: &Path, prefs: &Value) -> Result<()> {
-    validate(prefs)?;
-    for (root, file) in [
-        (dir, "settings.json"),
-        (dir, "ports.json"),
-        (dir, "commands.json"),
-        (shared, "logging.json"),
-    ] {
-        let path = root.join("config").join(file);
-        let mut data = json!({});
-        for (key, value) in prefs.as_object().unwrap() {
-            if filename(key) == file {
-                data[key] = value.clone();
+        fill(&PROFILE_SCHEMA, &mut self.profiles);
+        let mut ids = BTreeSet::new();
+        for p in self.devices() {
+            if !ids.insert(p["id"].as_str().unwrap()) {
+                return Err("Duplicate profile ID".into());
+            }
+            for t in p["triggers"].as_array().unwrap() {
+                if t["regex"] == true {
+                    regex::Regex::new(t["pattern"].as_str().unwrap()).map_err(err)?;
+                }
             }
         }
-        if file == "logging.json" {
-            // 旧版后台要求共享配置中存在布尔字段 daily，否则无法启动。
-            data["daily"] = json!(false);
+        for cmd in self.commands["commands"].as_array().unwrap() {
+            if cmd["profile_id"].as_str().is_some_and(|s| !ids.contains(s)) {
+                return Err("Unknown command profile_id".into());
+            }
         }
-        let content = serde_json::to_vec_pretty(&data).map_err(err)?;
-        if fs::read(&path).ok().as_ref() != Some(&content) {
-            write_file(&path, &content).map_err(err)?
+        Ok(())
+    }
+    fn save(&mut self, dir: &Path) -> Result<()> {
+        self.validate()?;
+        for (file, v) in [
+            ("settings", &self.settings),
+            ("profiles", &self.profiles),
+            ("commands", &self.commands),
+            ("logging", &self.logging),
+        ] {
+            let path = dir.join(format!("{file}.json"));
+            let bytes = serde_json::to_vec_pretty(v).map_err(err)?;
+            if fs::read(&path).ok().as_ref() != Some(&bytes) {
+                write_file(&path, &bytes).map_err(err)?;
+            }
+        }
+        Ok(())
+    }
+}
+fn load_json(path: &Path) -> Result<Value> {
+    let bytes = fs::read(path).map_err(err)?;
+    serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+pub fn load(root: &Path) -> Result<Shared> {
+    let dir = root.join("config");
+    let mut cfg = Shared {
+        settings: load_json(&dir.join("settings.json"))?,
+        profiles: load_json(&dir.join("profiles.json"))?,
+        commands: load_json(&dir.join("commands.json"))?,
+        logging: load_json(&dir.join("logging.json"))?,
+    };
+    cfg.validate()?;
+    Ok(cfg)
+}
+
+fn copy_fields(dest: &mut Value, source: &Value, keys: &[&str]) {
+    for &key in keys {
+        if let Some(v) = source.get(key) {
+            dest[key] = v.clone();
+        }
+    }
+}
+
+fn upgrade(cfg: &mut Shared, ports: &Value, presets: &Value, reconnect: bool) -> Result<()> {
+    let mut names = BTreeSet::new();
+    let pinned = |name: &str| {
+        ["top", "pins"]
+            .iter()
+            .any(|k| ports[k].as_array().into_iter().flatten().any(|p| p == name))
+    };
+    for key in ["configs", "aliases", "baud"] {
+        if let Some(v) = ports.get(key) {
+            names.extend(
+                v.as_object()
+                    .ok_or("Expected port map")?
+                    .keys()
+                    .map(String::as_str),
+            );
+        }
+    }
+    for key in ["top", "pins"] {
+        if let Some(v) = ports.get(key) {
+            for p in v.as_array().ok_or("Expected pinned array")? {
+                names.insert(p.as_str().ok_or("Expected port name")?);
+            }
+        }
+    }
+    for port in names {
+        let name = crate::hub::name(port).map_err(err)?;
+        let alias = ports["aliases"][port].as_str().filter(|v| !v.is_empty());
+        let baud = &ports["baud"][port];
+        let serial = &ports["configs"][port];
+        let legacy_default =
+            matches!(name.as_str(), "COM6" | "COM9" | "COM10" | "COM11") && baud == 1500000;
+        if serial.is_null()
+            && alias.is_none()
+            && !pinned(port)
+            && (baud.is_null() || legacy_default)
+        {
+            continue;
+        }
+        let mut config = cfg.settings["defaults"].clone();
+        if !serial.is_null() {
+            config = serial.clone();
+        } else if !baud.is_null() {
+            config["baudrate"] = baud.clone();
+        }
+        let id = name.to_ascii_lowercase();
+        if cfg.devices().iter().any(|p| p["id"] == id) {
+            continue;
+        }
+        cfg.profiles["profiles"].as_array_mut().ok_or("Invalid profiles")?.push(json!({
+            "id":id,"alias":alias.unwrap_or(&name),"match":{"port_fallback":name},"pinned":pinned(port),
+            "auto_reconnect":reconnect,"serial":config,"encoding":cfg.settings["encoding"]
+        }));
+    }
+    if !presets.is_null() {
+        for (i, item) in presets
+            .as_array()
+            .ok_or("Expected presets array")?
+            .iter()
+            .enumerate()
+        {
+            let payload = item.as_str().ok_or("Expected text preset")?;
+            if !payload.is_empty() {
+                cfg.commands["commands"].as_array_mut().ok_or("Invalid commands")?.push(json!({
+                    "id":format!("cmd_{}",i+1),"name":payload.chars().take(20).collect::<String>(),"profile_id":null,
+                    "payload":payload,"format":"text","newline":"\r\n","send_immediately":false,"delay_ms":0,"tags":[]
+                }));
+            }
         }
     }
     Ok(())
 }
 
-#[test]
-fn first_run_language_and_saved_choices() {
-    for id in [0x0004, 0x0804, 0x1004] {
-        assert_eq!(initial_language(id), "zh-CN");
+fn version(dir: &Path) -> Result<u32> {
+    match fs::read_to_string(dir.join("schema_version")) {
+        Ok(v) => v.trim().parse().map_err(err),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(err(e)),
     }
-    for id in [0x0404, 0x0c04, 0x1404, 0x0409, 0x0411, 0] {
-        assert_eq!(initial_language(id), "en");
-    }
+}
 
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let path = root.join("config/settings.json");
-    #[cfg(windows)]
-    assert_eq!(
-        read(root, root).unwrap()["language"],
-        initial_language(unsafe { GetUserDefaultUILanguage() })
+pub fn migrate(exe: &Path, root: &Path, dry: bool) -> Result<Value> {
+    let dir = root.join("config");
+    let _lock = if dry {
+        None
+    } else {
+        fs::create_dir_all(&dir).map_err(err)?;
+        let lock = fs::File::options()
+            .write(true)
+            .read(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("migration.lock"))
+            .map_err(err)?;
+        lock.lock().map_err(err)?;
+        Some(lock)
+    };
+    let v = version(&dir)?;
+    if v > 3 {
+        return Err("Unsupported newer configuration version".into());
+    }
+    if v == 3 {
+        load(root)?;
+        return Ok(json!({"migrated":false,"schema_version":3,"dry_run":dry}));
+    }
+    let mut cfg = Shared::default();
+    let mut old = json!({});
+    let backup = dir.join("backup-v2");
+    for (base, label) in [(root, "shared"), (exe, "executable")] {
+        let src = base.join("config");
+        if !src.try_exists().map_err(err)? || (label == "executable" && root == exe) {
+            continue;
+        }
+        for entry in fs::read_dir(src).map_err(err)? {
+            let entry = entry.map_err(err)?;
+            let path = entry.path();
+            if path
+                .extension()
+                .is_none_or(|ext| !ext.eq_ignore_ascii_case("json"))
+                || !entry.file_type().map_err(err)?.is_file()
+            {
+                continue;
+            }
+            let dest = backup.join(label).join(entry.file_name());
+            if !dry && !dest.try_exists().map_err(err)? {
+                write_file(&dest, &fs::read(&path).map_err(err)?).map_err(err)?;
+            }
+            let key = path
+                .file_stem()
+                .unwrap()
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            if !matches!(
+                key.as_str(),
+                "ports" | "commands" | "settings" | "logging" | "profiles"
+            ) {
+                continue;
+            }
+            if key == "logging" && old.get(&key).is_some() {
+                continue;
+            }
+            let value = load_json(if dest.exists() { &dest } else { &path })?;
+            if !value.is_object() {
+                return Err(format!("Expected object in {key}.json"));
+            }
+            if value["version"].as_u64().is_some_and(|n| n > 3) {
+                return Err("Unsupported newer configuration version".into());
+            }
+            old[&key] = value;
+        }
+    }
+    for (key, v) in [
+        ("settings", &mut cfg.settings),
+        ("profiles", &mut cfg.profiles),
+        ("commands", &mut cfg.commands),
+        ("logging", &mut cfg.logging),
+    ] {
+        if old[key]["version"] == 3 {
+            *v = old[key].clone();
+        }
+    }
+    copy_fields(
+        &mut cfg.settings,
+        &old["settings"],
+        &[
+            "defaults",
+            "language",
+            "theme",
+            "encoding",
+            "font_size",
+            "tray",
+            "error_words",
+            "warning_words",
+        ],
     );
-    for (language, seed) in [
-        ("zh-CN", include_str!("../installer/chinese.json")),
-        ("en", include_str!("../installer/english.json")),
-    ] {
-        write_file(&path, seed.as_bytes()).unwrap();
-        let prefs = read(root, root).unwrap();
-        assert_eq!(prefs["language"], language);
-        save(root, root, &prefs).unwrap();
-        assert_eq!(read(root, root).unwrap()["language"], language);
+    let reconnect = old["settings"]["reconnect"] == true;
+    if !old["logging"].is_null() {
+        if old["logging"]["log_capacity_mib"].is_null() && old["logging"]["daily"].is_boolean() {
+            cfg.logging["log_capacity_mib"] = json!(8);
+        }
+        copy_fields(
+            &mut cfg.logging,
+            &old["logging"],
+            &["directory", "log_capacity_mib"],
+        );
     }
+    if !cfg.profiles["profiles"].is_array() {
+        return Err("Invalid profiles".into());
+    }
+    upgrade(
+        &mut cfg,
+        &old["ports"],
+        &old["commands"]["presets"],
+        reconnect,
+    )?;
+    cfg.validate()?;
+    if !dry {
+        cfg.save(&dir)?;
+        write_file(&dir.join("schema_version"), b"3").map_err(err)?;
+    }
+    Ok(
+        json!({"migrated":!dry,"dry_run":dry,"schema_version":3,"profiles":cfg.devices().len(),
+        "commands":cfg.commands["commands"].as_array().unwrap().len(),"auto_reconnect":reconnect,"backup":backup}),
+    )
 }
 
-#[test]
-fn ui_choices_default_on_read_and_are_validated_before_save() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let path = root.join("config/settings.json");
-    for data in [
-        json!({"tray": true}),
-        json!({"tray": true, "language": "unknown", "theme": "unknown"}),
-        json!({"tray": true, "language": null, "theme": 0}),
-    ] {
-        write_file(&path, data.to_string().as_bytes()).unwrap();
-        let prefs = read(root, root).unwrap();
-        assert_eq!(prefs["language"], "zh-CN");
-        assert_eq!(prefs["theme"], "light");
-        assert_eq!(prefs["tray"], true);
+// Compatibility for the existing Tauri commands until the desktop switches to IPC v2.
+#[cfg(feature = "desktop")]
+pub fn read(exe: &Path, root: &Path) -> Result<Value> {
+    migrate(exe, root, false)?;
+    let cfg = load(root)?;
+    let mut p = cfg.settings.clone();
+    copy_fields(&mut p, &cfg.logging, &["directory", "log_capacity_mib"]);
+    p["aliases"] = json!({});
+    p["baud"] = json!({});
+    p["configs"] = json!({});
+    p["top"] = json!([]);
+    p["pins"] = json!([]);
+    p["reconnect"] = json!(cfg.devices().iter().any(|d| d["auto_reconnect"] == true));
+    for d in cfg.devices() {
+        if let Some(port) = d["match"]["port_fallback"].as_str() {
+            p["aliases"][port] = d["alias"].clone();
+            p["configs"][port] = d["serial"].clone();
+            p["baud"][port] = d["serial"]["baudrate"].clone();
+            if d["pinned"] == true {
+                p["pins"].as_array_mut().unwrap().push(json!(port));
+            }
+        }
     }
-    let mut prefs = read(root, root).unwrap();
-    prefs["language"] = json!("en");
-    for theme in ["dark", "system"] {
-        prefs["theme"] = json!(theme);
-        save(root, root, &prefs).unwrap();
-        assert_eq!(read(root, root).unwrap(), prefs);
+    let mut presets = vec![""; 3];
+    for (slot, cmd) in presets
+        .iter_mut()
+        .zip(cfg.commands["commands"].as_array().unwrap())
+    {
+        *slot = cmd["payload"].as_str().unwrap();
     }
-    for key in ["language", "theme"] {
-        let mut invalid = prefs.clone();
-        invalid[key] = json!("unknown");
-        assert!(save(root, root, &invalid).is_err());
-        assert_eq!(read(root, root).unwrap(), prefs);
-    }
+    p["presets"] = json!(presets);
+    Ok(p)
 }
 
-#[test]
-fn portable_save_does_not_mix_settings_and_commands() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let mut prefs = read(root, root).unwrap();
-    prefs["presets"][0] = json!("help");
-    prefs["tray"] = json!(true);
-    save(root, root, &prefs).unwrap();
-    assert_eq!(read(root, root).unwrap(), prefs);
-    assert!(!fs::read_to_string(root.join("config/settings.json"))
-        .unwrap()
-        .contains("help"));
-    prefs["defaults"]["baudrate"] = json!(0);
-    assert!(save(root, root, &prefs).is_err());
-    assert_eq!(read(root, root).unwrap()["defaults"]["baudrate"], 115200);
-}
-
-#[test]
-fn copies_share_only_logging_preferences() {
-    let dir = tempfile::tempdir().unwrap();
-    let a = dir.path().join("portable-a");
-    let b = dir.path().join("portable-b");
-    let shared = dir.path().join("user");
-    let custom = dir.path().join("custom");
-    let settings = a.join("config/settings.json");
-    write_file(&settings, br#"{"directory":"old","daily":true}"#).unwrap();
-    let mut prefs = read(&a, &shared).unwrap();
-    assert_eq!(prefs["directory"], "");
-    assert_eq!(prefs["log_capacity_mib"], 8);
-    assert_eq!(logging(&shared).unwrap(), (shared.join("logs"), 8));
-
-    prefs["theme"] = json!("dark");
-    prefs["directory"] = json!(custom);
-    prefs["log_capacity_mib"] = json!(128);
-    save(&a, &shared, &prefs).unwrap();
-    let local: Value = serde_json::from_slice(&fs::read(settings).unwrap()).unwrap();
-    assert!(local.get("directory").is_none() && local.get("log_capacity_mib").is_none());
-    let other = read(&b, &shared).unwrap();
-    assert_eq!(other["theme"], "light");
-    assert_eq!(other["directory"], json!(custom));
-    assert_eq!(other["log_capacity_mib"], 128);
-    write_file(&shared.join("config/settings.json"), b"invalid").unwrap();
-    assert_eq!(logging(&shared).unwrap(), (custom, 128));
-}
-
-#[test]
-fn legacy_logging_keeps_directory_and_defaults_to_eight_mib() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let path = root.join("config/logging.json");
-    let custom = root.join("custom");
-    for daily in [false, true] {
-        let legacy = json!({"directory": custom, "daily": daily});
-        write_file(&path, legacy.to_string().as_bytes()).unwrap();
-        assert_eq!(logging(root).unwrap(), (custom.clone(), 8));
-        let mut prefs = read(root, root).unwrap();
-        assert!(prefs.get("daily").is_none());
-        prefs["log_capacity_mib"] = json!(1);
-        save(root, root, &prefs).unwrap();
-        assert_eq!(logging(root).unwrap(), (custom.clone(), 1));
-        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(saved["daily"], false);
+#[cfg(feature = "desktop")]
+pub fn save(_exe: &Path, root: &Path, p: &Value) -> Result<()> {
+    let mut cfg = load(root)?;
+    copy_fields(
+        &mut cfg.settings,
+        p,
+        &[
+            "defaults",
+            "language",
+            "theme",
+            "encoding",
+            "font_size",
+            "tray",
+            "error_words",
+            "warning_words",
+        ],
+    );
+    copy_fields(&mut cfg.logging, p, &["directory", "log_capacity_mib"]);
+    let mut changes = Shared {
+        settings: cfg.settings.clone(),
+        ..Shared::default()
+    };
+    upgrade(&mut changes, p, &p["presets"], p["reconnect"] == true)?;
+    for item in changes.devices() {
+        let devices = cfg.profiles["profiles"].as_array_mut().unwrap();
+        if let Some(existing) = devices
+            .iter_mut()
+            .find(|d| d["match"]["port_fallback"] == item["match"]["port_fallback"])
+        {
+            copy_fields(existing, item, &["serial", "alias", "pinned"]);
+        } else {
+            devices.push(item.clone());
+        }
     }
+    for cmd in changes.commands["commands"].as_array().unwrap() {
+        let commands = cfg.commands["commands"].as_array_mut().unwrap();
+        if let Some(existing) = commands.iter_mut().find(|c| c["id"] == cmd["id"]) {
+            copy_fields(existing, cmd, &["payload"]);
+        } else if !commands.iter().any(|c| c["payload"] == cmd["payload"]) {
+            commands.push(cmd.clone());
+        }
+    }
+    cfg.save(&root.join("config"))
 }
 
-#[test]
-fn invalid_logging_preferences_do_not_fall_back_to_defaults() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let path = root.join("config/logging.json");
-    let mut prefs = read(root, root).unwrap();
-    for invalid in [
-        json!(0),
-        json!(129),
-        json!(-1),
-        json!(1.5),
-        json!("8"),
-        Value::Null,
-    ] {
-        prefs["log_capacity_mib"] = invalid;
-        assert!(save(root, root, &prefs).is_err());
-        let data =
-            json!({"directory":"","daily":false,"log_capacity_mib":prefs["log_capacity_mib"]});
-        write_file(&path, data.to_string().as_bytes()).unwrap();
-        assert!(logging(root).is_err());
-        assert!(read(root, root).is_err());
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn migration_is_idempotent_and_retains_real_legacy_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join("app");
+        let root = tmp.path().join("user");
+        let path = exe.join("config/ports.json");
+        let mut serial = Shared::default().settings["defaults"].clone();
+        serial["baudrate"] = json!(1500000);
+        let ports = json!({"configs":{"COM6":serial},"baud":{"COM6":1500000,"COM9":1500000,"COM10":9600,"COM11":1500000},
+            "aliases":{"COM11":"board"},"pins":["COM3"],"top":["COM6"]});
+        write_file(&path, ports.to_string().as_bytes()).unwrap();
+        write_file(
+            &exe.join("config/settings.json"),
+            br#"{"language":"en","reconnect":true}"#,
+        )
+        .unwrap();
+        write_file(
+            &exe.join("config/commands.json"),
+            br#"{"presets":["","help",""]}"#,
+        )
+        .unwrap();
+        write_file(
+            &root.join("config/logging.json"),
+            br#"{"directory":"","daily":true}"#,
+        )
+        .unwrap();
+        assert_eq!(migrate(&exe, &root, true).unwrap()["profiles"], 4);
+        assert!(!root.join("config/schema_version").exists());
+        migrate(&exe, &root, false).unwrap();
+        assert_eq!(migrate(&exe, &root, false).unwrap()["migrated"], false);
+        assert_eq!(load_json(&path).unwrap(), ports);
+        assert_eq!(
+            load_json(&root.join("config/backup-v2/executable/ports.json")).unwrap(),
+            ports
+        );
+        let cfg = load(&root).unwrap();
+        assert_eq!(cfg.logging["log_capacity_mib"], 8);
+        assert!(cfg.logging.get("daily").is_none());
+        assert_eq!(cfg.settings["language"], "en");
+        assert_eq!(cfg.commands["commands"][0]["newline"], "\r\n");
+        assert!(cfg
+            .devices()
+            .iter()
+            .all(|p| p["auto_reconnect"] == true && p["id"] != "com9"));
+        let com6 = cfg.devices().iter().find(|d| d["id"] == "com6").unwrap();
+        assert_eq!(com6["pinned"], true);
+        assert_eq!(com6["serial"]["baudrate"], 1500000);
     }
-    for data in [
-        "{",
-        "{}",
-        r#"{"directory":"relative","daily":true}"#,
-        r#"{"directory":"","daily":"false"}"#,
-    ] {
-        write_file(&path, data.as_bytes()).unwrap();
-        assert!(logging(root).is_err());
-        assert!(read(root, root).is_err());
+
+    #[test]
+    fn validate_all_four_files_before_committing() {
+        let mut cfg = Shared::default();
+        cfg.validate().unwrap();
+        let mut profile =
+            json!({"id":"board","match":{},"serial":cfg.settings["defaults"],"alias":"dev"});
+        cfg.profiles["profiles"] = json!([profile]);
+        cfg.validate().unwrap();
+        assert_eq!(cfg.devices()[0]["raw_tcp_http_guard"], true);
+        for (k, v) in [
+            ("triggers", json!([{}])),
+            ("id", json!("X")),
+            ("serial", json!({"baudrate":115200})),
+            ("match", json!({"port_fallback":"../COM4"})),
+            ("unknown", json!(false)),
+            ("permission_policy", json!("public")),
+        ] {
+            let mut bad = cfg.clone();
+            bad.profiles["profiles"][0][k] = v;
+            assert!(bad.validate().is_err(), "{k}");
+        }
+        profile["match"] = json!({"vid_pid":"0123:abCd"});
+        cfg.profiles["profiles"] = json!([profile]);
+        assert!(cfg.validate().is_err());
+        for k in [
+            "approval_timeout_seconds",
+            "lock_ttl_seconds",
+            "idle_shutdown_seconds",
+            "dangerous_command_patterns",
+        ] {
+            let mut bad = Shared::default();
+            bad.settings[k] = json!(-1);
+            assert!(bad.validate().is_err());
+        }
+        let mut bad = Shared::default();
+        bad.commands["commands"] = json!([{"id":"bad","delay_ms":5001}]);
+        assert!(bad.validate().is_err());
+        for k in [
+            "directory",
+            "log_capacity_mib",
+            "segment_size_mib",
+            "capture_quota_mib",
+            "capture_eviction",
+            "daily",
+        ] {
+            let mut bad = Shared::default();
+            bad.logging[k] = json!(0);
+            assert!(bad.validate().is_err());
+        }
     }
 }
