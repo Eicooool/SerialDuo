@@ -21,7 +21,7 @@ export interface Preferences {
   defaults: PortConfig;
   encoding: 'utf-8' | 'gb18030' | 'latin-1';
   directory: string;
-  daily: boolean;
+  log_capacity_mib: number;
   tray: boolean;
   reconnect: boolean;
   font_size: number;
@@ -66,7 +66,7 @@ export interface Inventory {
   instance_id: string;
   log_directory: string;
   default_log_directory: string;
-  daily_logs: boolean;
+  log_capacity_mib: number;
   version: string;
   version_warning?: string;
   mcp_clients: string[];

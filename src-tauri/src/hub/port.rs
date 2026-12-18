@@ -87,14 +87,14 @@ impl Port {
         config: Config,
         device: Arc<dyn Device>,
         dir: &Path,
-        daily: bool,
+        log_capacity_mib: u64,
         count: Arc<AtomicUsize>,
     ) -> Result<Arc<Self>> {
         let epoch = Uuid::new_v4().simple().to_string();
         let listener =
             telnet::bind(name).map_err(|e| format!("Cannot listen on localhost: {e}"))?;
         let telnet = listener.local_addr().map_err(|e| e.to_string())?.port();
-        let journal = Journal::new(dir, name, &epoch, daily)?;
+        let journal = Journal::new(dir, name, &epoch, log_capacity_mib)?;
         journal.record("open", &[], 0);
         let port = Arc::new(Self {
             name: name.to_owned(),

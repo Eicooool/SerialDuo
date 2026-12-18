@@ -71,18 +71,37 @@ test('portable and bundled MCP clients share one per-user daemon across restarts
     assert.equal((await inventory(b)).mcp_clients.length, 2);
     assert.deepEqual(second.open, []);
     assert.equal(info.log_directory, join(shared, 'logs'));
+    assert.equal(info.log_capacity_mib, 8);
     assert.equal(second.log_directory, info.log_directory);
     assert.deepEqual((await invoke(a, 'search_history', {port:'COM1'})).structuredContent.lines, []);
     assert.equal((await invoke(b, 'lock_port', {port:'COM1', target:'gui'})).isError, true);
     assert.equal((await invoke(b, 'stop')).isError, true);
 
     const port = 'COM101';
-    const data = Buffer.from('shared RX\n');
+    const rows = ['shared RX', ...Array.from({length:402}, (_, i) => `RX ${i}`)];
+    const data = Buffer.from(rows.join('\n') + '\n');
     const event = {epoch:'test', time:new Date().toISOString(), kind:'rx', end:data.length, base64:data.toString('base64'), source:''};
     mkdirSync(join(info.log_directory, port));
-    writeFileSync(join(info.log_directory, port, 'events.jsonl'), JSON.stringify(event) + '\n');
+    const log = join(info.log_directory, port, 'events.jsonl');
+    writeFileSync(log, JSON.stringify(event) + '\n');
     const history = await invoke(b, 'search_history', {port, keyword:'shared'});
     assert.deepEqual(history.structuredContent.lines.map(row => row.text), ['shared RX']);
+
+    // Page boundaries fall inside one RX event. New output must not shift the older pages.
+    let before;
+    for (let end = rows.length; end > 0; end -= 200) {
+      const page = await invoke(a, 'search_history', {port, keyword:'RX', limit:200, before});
+      assert.equal(page.isError, false, page.content[0].text);
+      assert.deepEqual(page.structuredContent.lines.map(row => row.text), rows.slice(Math.max(0, end - 200), end));
+      before = page.structuredContent.before;
+      if (end > 200) assert.equal(typeof before, 'string');
+      if (end === rows.length) {
+        const next = Buffer.from('RX new\n');
+        const appended = {...event, end:event.end + next.length, base64:next.toString('base64')};
+        writeFileSync(log, JSON.stringify(appended) + '\n', {flag:'a'});
+      }
+    }
+    assert.equal(before, null);
 
     const stale = readFileSync(endpoint);
     try {
@@ -97,10 +116,13 @@ test('portable and bundled MCP clients share one per-user daemon across restarts
     await closeSessions();
     assert.equal(cli('stop').stopped, true);
     assert.equal(existsSync(endpoint), false);
+    mkdirSync(join(shared, 'config'), {recursive:true});
+    writeFileSync(join(shared, 'config/logging.json'), JSON.stringify({directory:'', log_capacity_mib:37}));
     // Simulate an unclean shutdown that left the previous endpoint behind.
     writeFileSync(endpoint, stale);
     const restarted = await inventory(await session(bundled));
     assert.notEqual(restarted.instance_id, info.instance_id);
+    assert.equal(restarted.log_capacity_mib, 37);
     assert.equal(JSON.parse(readFileSync(endpoint)).instance_id, restarted.instance_id);
     await closeSessions();
     assert.deepEqual(readdirSync(bundled), ['SerialDuo.exe']);

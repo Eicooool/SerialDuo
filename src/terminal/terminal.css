@@ -62,28 +62,12 @@
 }
 .term-toolbar {
   height: 49px;
-  padding: 0 12px 0 9px;
+  padding: 0 12px;
   gap: 9px;
   background: var(--term-bar);
   border-bottom: 1px solid var(--border-light);
 }
-.term-toolbar [role=tablist] { display: flex; gap: 8px; margin-right: auto; height: 100%; }
-.term-toolbar button[role=tab] {
-  border: 0;
-  border-radius: 0;
-  width: 107px;
-  height: 100%;
-  color: var(--term-muted);
-  font-size: 16px;
-  gap: 7px;
-}
-.term-toolbar button[role=tab] svg { width: 18px; height: 18px; }
-.term-toolbar button[aria-selected=true] {
-  color: var(--text-primary);
-  font-weight: 650;
-  box-shadow: inset 0 -2px var(--brand-primary, #f05a28);
-}
-.term-toolbar button[aria-selected=true] svg { color: var(--brand-ink); }
+.term-find { margin-left: auto; }
 .term-content {
   min-height: 0;
   flex: 1;
@@ -147,16 +131,16 @@
   color: var(--term-muted);
   font-size: 12px;
   line-height: 30px;
-  padding: 3px 13px 9px 16px;
+  padding: 3px 16px 6px;
   gap: 18px;
   white-space: nowrap;
 }
-.term-info button { margin-left: auto; font-size: 14px; }
 .term-lock, .term-keyboard { color: var(--brand-ink); min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .term-lock svg { margin-right: 4px; vertical-align: -2px; }
 .term-keyboard { margin-left: auto; }
 .term-search {
   align-self: flex-end;
+  max-width: calc(100% - 24px);
   gap: 4px;
   padding: 4px;
   background: var(--term-bar);
@@ -180,6 +164,7 @@
 .term-search small { min-width: 53px; text-align: center; color: var(--term-muted); font-size: 12px; }
 .term-search input::placeholder, .term-sender textarea::placeholder { color: var(--term-muted); }
 .term-search button { padding: 0; width: 29px; font-size: 13px; }
+.term-search .term-history { width: auto; padding: 0 8px; }
 .term-sender { padding: 10px 14px 12px; background: var(--term-bar); border-top: 1px solid var(--border-light); }
 .term-sender > div { gap: 8px; }
 .term-sender textarea { font: 13px/22px var(--mono); padding: 7px 9px; }
@@ -208,10 +193,9 @@
 .term-preset-form p { font-size: 13px; color: var(--text-secondary); margin: 0; }
 .term-preset-form p[role=alert] { color: var(--danger-ink); }
 .term-preset-form footer { margin: 4px -20px 0; }
-@container terminal (width < 800px) {
+@container terminal (width < 720px) {
   .term-toolbar { gap: 6px; }
   .term-toolbar > button span { display: none; }
-  .term-toolbar > button { width: 35px; }
   .term-info { gap: 10px; }
 }
 @container output (height < 310px) {

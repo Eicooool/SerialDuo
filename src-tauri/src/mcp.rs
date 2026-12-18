@@ -40,8 +40,9 @@ fn tools() -> Vec<Value> {
         "cursor":{"type":["string","null"]},"max_bytes":{"type":"integer","minimum":1,"maximum":65536,"default":16384},
         "wait_seconds":{"type":"number","minimum":0,"maximum":30,"default":0},"encoding":enc
     }),vec!["port"]);
-    add("search_history","Search retained RX history even when closed. Literal case-insensitive match, UTC timestamps, most recent lines.",json!({
-        "keyword":{"type":"string","maxLength":256},"limit":{"type":"integer","minimum":1,"maximum":500,"default":100}
+    add("search_history","Search retained RX history even when closed. Literal case-insensitive match, UTC timestamps, newest page first. Pass the returned before token with the same search to get older matches. Stop when before is null.",json!({
+        "keyword":{"type":"string","maxLength":256},"limit":{"type":"integer","minimum":1,"maximum":500,"default":100},
+        "before":{"type":"string","minLength":1,"maxLength":128}
     }),vec!["port"]);
     add(
         "send",

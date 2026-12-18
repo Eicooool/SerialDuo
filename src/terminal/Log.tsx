@@ -1,5 +1,6 @@
 import { memo, useMemo, type ReactNode } from 'react';
 import type { Preferences } from '../bridge';
+import { renderLog, type History } from './stream';
 
 function colors(errors: string[], warnings: string[]) {
   const words = (values: string[]) => values.filter(Boolean)
@@ -39,6 +40,13 @@ export const Log = memo(function Log({ value, prefs }: { value: string; prefs: P
     start = end;
   }
   return <>{pages}</>;
+});
+
+export const HistoryPage = memo(function HistoryPage({ page, prefs, hex, timestamps, filter }: {
+  page: History; prefs: Preferences; hex: boolean; timestamps: boolean; filter: string;
+}) {
+  const value = renderLog([], page, prefs.encoding, hex, timestamps, filter);
+  return hex ? value : <Log value={value} prefs={prefs} />;
 });
 
 export function selectHit(pre: HTMLElement, start: number, length: number) {

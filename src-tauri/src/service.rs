@@ -82,7 +82,6 @@ fn send(channel: &mut Channel, value: Value) -> Result<()> {
 struct Server {
     root: PathBuf,
     dir: PathBuf,
-    daily: bool,
     endpoint: Value,
     hub: Hub,
     stopping: Mutex<bool>,
@@ -112,7 +111,7 @@ impl Server {
             out["version"] = json!(VERSION);
             out["log_directory"] = json!(self.dir);
             out["default_log_directory"] = json!(self.root.join("logs"));
-            out["daily_logs"] = json!(self.daily);
+            out["daily_logs"] = json!(false);
         }
         Ok(out)
     }
@@ -184,7 +183,7 @@ pub fn serve() -> Result<()> {
     let runtime = root.join("runtime");
     fs::create_dir_all(&runtime).map_err(err)?;
     let _lock = try_lock(&runtime.join("service.lock"))?.ok_or("当前用户的后台已在运行")?;
-    let (dir, daily) = config::logging(&root)?;
+    let (dir, log_capacity_mib) = config::logging(&root)?;
     fs::create_dir_all(&dir).map_err(err)?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(err)?;
     listener.set_nonblocking(true).map_err(err)?;
@@ -195,10 +194,9 @@ pub fn serve() -> Result<()> {
     let path = runtime.join("service.json");
     config::write_file(&path, &serde_json::to_vec(&endpoint).map_err(err)?).map_err(err)?;
     let server = Arc::new(Server {
-        hub: Hub::new(dir.clone(), daily),
+        hub: Hub::new(dir.clone(), log_capacity_mib),
         root,
         dir,
-        daily,
         endpoint,
         stopping: Mutex::new(false),
         gui: Mutex::new(()),
@@ -383,6 +381,13 @@ impl Client {
             return Err(message.to_owned());
         }
         let mut data = response.get("ok").cloned().ok_or("无效的后台响应")?;
+        // The 2.2.0 service silently ignores newer history arguments.
+        if op == "search_history"
+            && data.get("before").is_none()
+            && (args["before"].is_string() || args["regex"] == true || args["sensitive"] == true)
+        {
+            return Err("此查询需要新版后台。请在采集结束后用新版重启后台。Restart the service with the updated app after capture ends.".into());
+        }
         if let Some(message) = &self.version_warning {
             if data.is_object() && (self.role != "gui" || op == "list_ports") {
                 data["version_warning"] = json!(message);

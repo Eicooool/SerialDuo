@@ -27,7 +27,39 @@ test('logs retain the bounded tail, report gaps and accept legacy encodings', ()
   const gb = [frame(Uint8Array.of(0xd6)), frame(Uint8Array.of(0xd0))];
   assert.equal(renderLog(gb, null, 'gb18030', false, false, ''), '中');
   const gap = [frame('a'), frame(Uint8Array.of(0xe9), 3)];
-  assert.equal(renderLog(gap, null, 'latin-1', false, false, ''), 'a\n[实时缓冲区已覆盖 3 字节，请查历史]\né');
+  assert.equal(renderLog(gap, null, 'latin-1', false, false, ''), 'a\n[实时缓冲区已覆盖 3 字节，按 Ctrl+F 后选择「搜索历史」]\né');
+});
+
+test('history can overlap the live buffer without duplicating lines when returning to live output', () => {
+  const log = new Capture();
+  const render = history => renderLog(log.frames, history, 'utf-8', false, false, '');
+  log.add({ base64: btoa('ready\r\npar'), bytes_lost: 0 });
+  const history = { lines: [{ text: 'older' }, { text: 'ready' }], truncated: false };
+  log.add({ base64: btoa('tial\r\n'), bytes_lost: 0 });
+  assert.equal(render(history), 'older\nready\n');
+  assert.equal(render(null), 'ready\npartial\n');
+});
+
+test('history retains the oldest visible output beyond the live buffer limits', () => {
+  const lines = Array.from({ length: 8300 }, (_, i) => ({ text: 'row ' + i + ' ' + 'x'.repeat(32) }));
+  const text = renderLog([], { lines }, 'utf-8', false, false, '');
+  assert.equal(text, lines.map(line => line.text + '\n').join(''));
+});
+
+test('history searches ignore timestamps but select the correct on-screen offsets', async t => {
+  let result;
+  globalThis.self = { postMessage: data => { result = data; } };
+  t.after(() => { delete globalThis.self; });
+  await import('./search.worker.ts');
+  const text = '[12-17 12:00:00.000] first\n[12-17 12:00:00.000] RX 12\n';
+  const data = { text, index: -1, history: true, timestamps: true, query: '^RX', regex: true };
+  self.onmessage({ data });
+  assert.deepEqual(result.hit, [text.indexOf('RX'), 2]);
+  self.onmessage({ data: { ...data, query: '12', regex: false } });
+  assert.equal(result.count, 1);
+  assert.deepEqual(result.hit, [text.lastIndexOf('12'), 2]);
+  self.onmessage({ data: { ...data, history: false, query: '12', regex: false } });
+  assert.equal(result.count, 5);
 });
 
 test('manual reading accepts new rows but holds its position when the log rolls', () => {
@@ -44,7 +76,7 @@ test('language changes notices without translating device text or commands', () 
   const t = textFor('en');
   const input = '设备已连接';
   assert.equal(renderLog([frame(input, 3)], null, 'utf-8', false, false, '', t),
-    '[Live buffer overrun: 3 bytes lost. Check History.]\n' + input);
+    '[Live buffer overrun: 3 bytes lost. Press Ctrl+F and select Search history.]\n' + input);
   assert.deepEqual(command(input, false, '\n', 'utf-8', t), command(input, false, '\n', 'utf-8'));
   assert.throws(() => command('0', true, '', 'utf-8', t), /pairs of hex digits/);
   assert.throws(() => command('', false, '', 'utf-8', t), /65,536 bytes/);

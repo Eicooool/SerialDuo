@@ -37,7 +37,7 @@ If you have the source, [build either package](#build-from-source).
 
 1. Launch SerialDuo from the Start menu or double-click `SerialDuo.exe` in the portable folder.
 2. Press `Ctrl+K` to search by COM port, hardware description, or alias. Select your device. If another terminal already has that COM port open, disconnect it first. You can [reconnect through Telnet](#connect-windterm) once SerialDuo opens the port.
-3. **Opening a port or toggling DTR or RTS can reset the board.** Check the device, baud rate, and [other port settings](#port-settings-and-reconnection). Click **Connect** (连接串口) and watch the **Live** (实时输出) tab.
+3. **Opening a port or toggling DTR or RTS can reset the board.** Check the device, baud rate, and [other port settings](#port-settings-and-reconnection). Click **Connect** (连接串口). The terminal shows live output by default.
 
 **Change the app language** by pressing `Ctrl+,`, choosing **English** or **简体中文** under **Language** (界面语言), and clicking **Save** (保存).
 
@@ -129,17 +129,17 @@ Automatic reconnection only applies to ports this window opened and then lost un
 
 | Task | How to do it |
 | --- | --- |
-| Follow live output | Click a log line or scroll up to hold your place. Click **Scroll to end** (滚动到末尾) to follow new output again. Right-click the output area to toggle timestamps or hex display. |
-| Pause the display | Pausing makes the interactive terminal read-only. Click **Resume** (继续) to continue. The service keeps collecting data. Each port has a 1 MiB live buffer that overwrites the oldest bytes when full. |
-| Search history | Open **History** (历史记录) or right-click a port and choose **Search history** (搜索历史). This also works for disconnected ports. Leave the keyword blank to see recent received lines. |
-| Find or clear text | Press `Ctrl+F` to search, `Enter` for the next match, or `Shift+Enter` for the previous one. Click **Find** (搜索) again to close it and remove the filter. Press `Ctrl+L` to clear the current view. |
+| Follow live output | Click a log line or scroll up to hold your place. Click **Scroll to end** (滚动到末尾) to follow new output again. With direct input off, right-click the output area to toggle timestamps or hex display. |
+| Pause the display | Pausing blocks direct input. Click **Resume** (继续) to continue. The service keeps collecting data. Each port has a 1 MiB live buffer that overwrites the oldest bytes when full. |
+| Search live output | On a connected port, press `Ctrl+F` and type a keyword. By default, the search covers only the live output retained in this window. Press `Enter` for the next match or `Shift+Enter` for the previous one. Press `Esc` to close the search bar or `Ctrl+L` to clear the current view. |
+| Search history | Select **Search history** (搜索历史) in the search bar or the port’s right-click menu. Without an active session, `Ctrl+F` opens history directly. Type a keyword and press `Enter` to search retained output on disk, or leave it blank to browse all entries. Scroll to the top to load older entries or matches, up to 200 per page. Press `Esc` to exit, or click **Back to live** (返回实时) while connected. |
 | Export received data | Right-click a port and choose **Export log** (导出日志). SerialDuo decodes the received bytes using the window’s encoding and saves UTF-8 text as `.log` or `.txt`. |
-| Edit before sending | Expand **Commands** (指令发送). Press `Enter` to send one line, `Shift+Enter` to insert a line break, or `Ctrl+Enter` to send multiple lines. The window keeps a separate draft for each port. Use ↑ and ↓ to recall up to 50 commands successfully written to that port. |
-| Type directly | After connecting, select **Terminal** (交互终端). When you have write access, keystrokes and pasted text go straight to the port. Select this tab again after switching devices. |
+| Edit before sending | Click **Commands** (指令发送) on the terminal toolbar to open the editor. Press `Enter` to send one line, `Shift+Enter` to insert a line break, or `Ctrl+Enter` to send multiple lines. The window keeps a separate draft for each port. Use ↑ and ↓ to recall up to 50 commands successfully written to that port. |
+| Type directly | **Direct input** (键盘直输) on the toolbar is off by default. Turn it on to send keystrokes and pasted text from the output area straight to the port when you have write access. Switching ports, starting a new session, or searching history turns it off. |
 
 Text commands end in CRLF by default. You can choose LF or no line ending. In HEX mode, enter pairs of hexadecimal digits, one pair per byte. HEX mode defaults to no line ending. Clicking a saved command fills the editor so you can review it before sending. The desktop window supports UTF-8, GB18030, and Latin-1 independently of Telnet and MCP.
 
-**Clearing the screen affects only this window.** Live output and the interactive terminal share one clear point per port. History tracks its own. Clearing a view leaves disk logs, other clients’ read positions, exports, and MCP history results intact.
+**Clearing the screen affects only this window.** Each port keeps separate clear points for live output and history searches. Clearing a view leaves disk logs, other clients’ read positions, exports, and MCP history results intact.
 
 ## MCP tools
 
@@ -154,7 +154,7 @@ Call `list_ports` first. Check `available` for detected devices and `open` for p
 | `list_ports`, `port_status` | Inspect detected devices, open ports, connected clients, and write locks. `list_ports` never opens a port. |
 | `open_port`, `close_port` | Reuse an open port with matching settings. The service rejects conflicting settings. Closing a port affects everyone using it. |
 | `read_output` | Omit `cursor` to start at the oldest byte in the live buffer. For new output only, start with `cursor_end` from `port_status`. Pass the returned `cursor` to the next read and check `has_more` and `bytes_lost`. Get a fresh cursor after reopening the port. |
-| `search_history` | Search saved device output, even after disconnecting. The search is literal and case-insensitive. It returns only matching lines, with UTC timestamps. The default is the 100 most recent matches, with a maximum of 500. |
+| `search_history` | Search saved device output, even after disconnecting. Matching is literal and case-insensitive, with UTC timestamps. Each page defaults to 100 matches, up to 500. Pass the returned `before` token with the same port and keyword for older matches. A null `before` marks the oldest page. |
 | `send`, `send_bytes` | `send` writes text in the specified encoding without adding a newline. For raw bytes, pass Base64-encoded data in `base64_data` to `send_bytes`. |
 | `execute` | Write text plus a line ending and wait for the literal string in `expect`. The default line ending is `\r`. Set `timeout` to a value from 0.1 to 120 seconds. It defaults to 10 seconds. |
 | `lock_port`, `unlock_port` | Acquire or release exclusive write access for the current MCP session. Release the lock as soon as you finish. |
@@ -180,7 +180,7 @@ Check `outcome` to see how the wait ended. Its value is `matched`, `timeout`, or
 
 With capture enabled, two fields replace `bytes_lost`. `rx_gap_bytes` counts missing input bytes and `preview_omitted_bytes` counts bytes left out of the preview. For example, if the service receives and saves 70,462 consecutive bytes, `received_bytes` and `saved_bytes` both equal 70,462. The preview omits 68,414 bytes and the input gap is zero. If saving fails, check `capture_error`.
 
-Each capture is limited to 128 MiB. Capture files can take up to 512 MiB per port. The service cannot save a new file that would exceed either limit. Log rotation leaves capture files untouched, so move or delete old captures as needed.
+Each capture is limited to 128 MiB. Capture files can take up to 512 MiB per port. The service cannot save a new file that would exceed either limit. Captures are separate from the log capacity limit, so move or delete old captures as needed.
 
 ## Exit and update
 
@@ -197,7 +197,9 @@ Each capture is limited to 128 MiB. Capture files can take up to 512 MiB per por
 & "$env:LOCALAPPDATA\SerialDuo\runtime\SerialDuo-service.exe" stop
 ```
 
-**Upgrading from 2.1.x.** Stop each old service from its original folder before replacing the executable. Exit old MCP sessions and update their launch paths. Version 2.2 cannot detect a 2.1.x service running from a different folder. It does not migrate settings or logs. Note any custom log folder and rotation preferences before opening the new version and reapply them after upgrading.
+**Upgrading from 2.1.x.** Stop each old service from its original folder before replacing the executable. Exit old MCP sessions and update their launch paths. Version 2.2 cannot detect a 2.1.x service running from a different folder. It does not migrate settings or logs. Note any custom log folder before opening the new version and select it again after upgrading.
+
+**Upgrading from 2.2.0 to 2.2.1.** Once capture has finished and all ports are closed, end old MCP sessions and stop the old service. Update all desktop copies and MCP bundles before restarting. History paging and custom log capacity require the new service. Opening an older desktop app can reset the capacity setting, and the old service can trim larger logs to the previous 8 MiB limit.
 
 **Mixing versions from 2.2 onward.** When versions differ but the internal service protocol is compatible, SerialDuo reuses the running service. The desktop app shows a warning and `list_ports` returns `version_warning`. An incompatible protocol blocks the connection. Use the original version to stop the service manually, then start the new version. A version mismatch never triggers an automatic upgrade or restart.
 
@@ -207,9 +209,9 @@ Open **…** in the lower left and choose **Open log folder** (打开日志目�
 
 | Path | Contents |
 | --- | --- |
-| `config/logging.json` | Log folder (defaults to `logs/`) and daily rotation |
+| `config/logging.json` | Log folder (defaults to `logs/`) and per-port log capacity (`log_capacity_mib`) |
 | `logs/COMx/events.jsonl` | Port events. `rx` records incoming data. `tx` records a write attempt and its source. A failed write adds a `tx_error` event. |
-| `logs/COMx/previous.jsonl` | The previous day with recorded events, when daily rotation is enabled |
+| `logs/COMx/previous.jsonl` | Legacy log, still available for search and export and excluded from the current log limit |
 | `logs/COMx/captures/*.log` | Raw bytes saved by individual MCP captures |
 | `runtime/` | Service lock, connection credentials, `SerialDuo-service.exe`, `serve-error.log` and `gui-error.log` |
 
@@ -222,7 +224,9 @@ Each desktop copy keeps these files next to its own executable.
 | `config/commands.json` | Three saved command slots |
 | `runtime/webview/` | WebView2 data, including where each view was cleared |
 
-When the next event would take a log over 8 MiB, SerialDuo keeps about 7 MiB of the most recent complete records and appends the new event. Restart the service after changing the log directory or rotation settings. Existing logs stay in their original location.
+In **Settings → Log storage → Log capacity**, enter a whole number from 1 to 128 MiB. The default is 8 MiB. The limit applies separately to each port’s `events.jsonl`. If the next event would exceed the limit, SerialDuo drops the oldest records, keeps the latest complete records up to about 90% of the limit, then appends the new event.
+
+Restart the service to apply folder or capacity changes. Existing logs stay in their original location. If you lower the limit, the next write trims any oversized file for that port. Check `log_capacity_mib` in the `list_ports` response for the active limit.
 
 The management interface and Telnet endpoints listen only on the loopback address. **Keep Telnet ports local and both folders private.** Settings, logs, and echoed input can contain credentials. Base64 provides no encryption. Keep passwords out of saved commands. Distribute only packages created by the build scripts.
 
@@ -236,9 +240,11 @@ If the device echoes input, you’ll usually see the command in the terminal. Wh
 
 Each `SerialDuo.exe mcp` process handles a separate stdio session. They share one `SerialDuo-service.exe` process. Initializing MCP and listing tools do not start the service. Calling a tool starts it on demand. Quitting from the tray stops the service, but the MCP host can keep its sessions alive. Ending an MCP session leaves open ports connected. Check `open` in the `list_ports` response to see which ports the service holds.
 
-**Why does an export contain more lines than the History tab?**
+**Why does an export contain more lines than my history search results?**
 
-The window shows at most the latest 200 lines. History queries return up to 4,096 characters per line and 65,536 characters in total. The keyword and the point where you cleared the view also affect which lines appear. If the log has gaps or the results were cut short, the app warns that the results may be incomplete and MCP reports `truncated: true`. An export reads the received records still on disk.
+History starts with the newest page. Scroll up to load more, or search directly for a keyword even if it occurs before the most recent 200 entries. Each page returns up to 4,096 characters per line and 65,536 characters in total. History searches match each received line, including ANSI control sequences sent by the device and excluding timestamps added by the app. History regular expressions do not support lookaround or backreferences. The keyword and the point where you cleared the view also affect which lines appear. An export reads all received records still on disk.
+
+For MCP, a non-null `before` means older matches are available. The `incomplete` flag indicates a gap or a clipped line. Either condition sets `truncated` to `true`. If older logs are overwritten and the page token expires, start a fresh search.
 
 **What if the service won’t start?**
 

@@ -9,15 +9,16 @@ import { useText } from './i18n';
 const factory = {
   language: 'zh-CN', theme: 'light',
   defaults: { baudrate: 115200, bytesize: 8, parity: 'N', stopbits: 1, flow_control: 'none', dtr: false, rts: false },
-  reconnect: false, tray: false, directory: '', daily: false, encoding: 'utf-8', font_size: 13,
+  reconnect: false, tray: false, directory: '', log_capacity_mib: 8, encoding: 'utf-8', font_size: 13,
   error_words: ['ERROR'], warning_words: ['WARN'],
 } satisfies Partial<Preferences>;
 
 type Values = Pick<Preferences, keyof typeof factory>;
 
 function values(prefs: Preferences): Values {
-  const { language, theme, defaults, reconnect, tray, directory, daily, encoding, font_size, error_words, warning_words } = prefs;
-  return { language, theme, defaults: { ...factory.defaults, ...defaults }, reconnect, tray, directory, daily, encoding, font_size, error_words, warning_words };
+  const { language, theme, defaults, reconnect, tray, directory, log_capacity_mib, encoding, font_size, error_words, warning_words } = prefs;
+  return { language, theme, defaults: { ...factory.defaults, ...defaults }, reconnect, tray, directory, log_capacity_mib,
+    encoding, font_size, error_words, warning_words };
 }
 
 function Keywords({ name, words, onChange }: {
@@ -68,7 +69,9 @@ export default function PreferencesDialog({ prefs, directory, idle, onClose, onS
   const [saving, setSaving] = useState(false);
   const [menu, setMenu] = useState<{ field: Choice; anchor: HTMLButtonElement }>();
   const [error, setError] = useState('');
-  const logsChanged = prefs.directory !== draft.directory || prefs.daily !== draft.daily;
+  const capacity = draft.log_capacity_mib;
+  const validCapacity = Number.isInteger(capacity) && capacity >= 1 && capacity <= 128;
+  const logsChanged = prefs.directory !== draft.directory || prefs.log_capacity_mib !== capacity;
 
   function change(next: Partial<Values>) {
     setDraft(previous => ({ ...previous, ...next }));
@@ -96,9 +99,9 @@ export default function PreferencesDialog({ prefs, directory, idle, onClose, onS
       setError(String(reason));
     }
   }
-  function toggle(field: 'reconnect' | 'tray' | 'daily', title: string, detail?: string) {
+  function toggle(field: 'reconnect' | 'tray', title: string) {
     return <label className="toggle-row">
-      <span>{title}{detail && <small>{detail}</small>}</span>
+      {title}
       <input type="checkbox" role="switch" checked={draft[field]} onChange={e => change({ [field]: e.target.checked })} />
     </label>;
   }
@@ -141,7 +144,7 @@ export default function PreferencesDialog({ prefs, directory, idle, onClose, onS
       <section>
         <div className="pref-heading">
           <strong>{t('日志存储', 'Log storage')}</strong>
-          <small><Info size={14} />{t('路径和轮转设置在重启后台后生效', 'Restart the service to apply folder and rotation changes')}</small>
+          <small><Info size={14} />{t('目录和容量在重启后台后生效', 'Restart the service to apply folder and capacity changes')}</small>
         </div>
         <div className="dir-row">
           <input aria-label={t('日志目录', 'Log folder')} value={draft.directory || directory || t('默认日志目录', 'Default log folder')}
@@ -149,8 +152,18 @@ export default function PreferencesDialog({ prefs, directory, idle, onClose, onS
           <button onClick={browse}><Folder size={16} />{t('选择目录', 'Browse')}</button>
           <button onClick={() => change({ directory: '' })}>{t('恢复默认', 'Use default')}</button>
         </div>
-        {toggle('daily', t('按天轮转', 'Rotate logs daily'), t('每个串口最多保留约 8 MiB，开启后另保留上一个记录日。',
-          'Each port keeps up to about 8 MiB. Daily rotation also keeps the previous day with logs.'))}
+        <div className="pref-row">
+          <label htmlFor="log-capacity">{t('日志容量', 'Log capacity')}</label>
+          <input id="log-capacity" type="number" min={1} max={128} step={1} required
+            value={Number.isNaN(capacity) ? '' : capacity} aria-invalid={!validCapacity} aria-describedby="capacity-range capacity-help"
+            onChange={e => change({ log_capacity_mib: e.currentTarget.valueAsNumber })} />
+          <label htmlFor="log-capacity">MiB</label>
+          <small id="capacity-range" aria-live="polite">{validCapacity
+            ? t('范围 1～128，默认 8', 'Range 1–128, default 8')
+            : t('请输入 1 到 128 之间的整数', 'Enter a whole number from 1 to 128')}</small>
+        </div>
+        <small id="capacity-help">{t('每个串口独立存储日志。写满后自动覆盖最早的日志，保留最近约 90% 的内容。',
+          'Each port has its own limit. When full, SerialDuo overwrites the oldest entries and keeps about 90% of the log.')}</small>
       </section>
       <section>
         <div className="pref-heading">
@@ -190,7 +203,7 @@ export default function PreferencesDialog({ prefs, directory, idle, onClose, onS
         <button className="reset" disabled={saving} onClick={() => change(factory)}>{t('恢复全部默认', 'Restore defaults')}</button>
         <small role="alert" title={error}>{error}</small>
         <button disabled={saving} onClick={close}>{t('取消', 'Cancel')}</button>
-        <button className="accent" disabled={saving} onClick={submit}>
+        <button className="accent" disabled={saving || !validCapacity} onClick={submit}>
           {logsChanged && idle ? t('保存并重启后台', 'Save and restart service') : t('保存', 'Save')}
         </button>
       </>}

@@ -62,7 +62,7 @@ struct Rig {
 impl Rig {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let hub = Hub::new(dir.path().to_owned(), false);
+        let hub = Hub::new(dir.path().to_owned(), 8);
         let (input, rx) = mpsc::channel();
         let device = Arc::new(Memory {
             rx: Mutex::new(rx),

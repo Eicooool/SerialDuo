@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.2.1 — 2026-12-18
+
+- The terminal opens on live output. Use **Direct input** to send keystrokes or **Commands** to edit before sending. On a connected port, `Ctrl+F` starts in the live view.
+- Choose **Search history** to search all retained output since the last clear. Scroll up to load earlier entries or matches without losing your place. The desktop app loads up to 200 lines per page.
+- Set the log capacity per port from 1 to 128 MiB. The default is 8 MiB. This replaces daily rotation. Existing `previous.jsonl` files remain searchable and exportable.
+- MCP clients can pass the `before` token from `search_history` to fetch older matches. The new `incomplete` flag reports gaps and clipped lines.
+- After capture ends, stop the 2.2.0 service and update all desktop and MCPB copies. Older versions can reset custom capacity settings and trim larger logs to the old limit.
+
 ## 2.2.0 — 2026-12-17
 
 - One desktop window and multiple MCP sessions share a service per Windows account across installation folders. Compatible versions can connect with a warning. An incompatible service must be stopped manually with the original version.

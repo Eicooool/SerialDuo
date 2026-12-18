@@ -2,7 +2,7 @@ use crate::{err, Result};
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::Write,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 #[cfg(windows)]
@@ -21,11 +21,18 @@ pub fn user_home() -> Result<PathBuf> {
     Ok(root.join("SerialDuo"))
 }
 
-pub fn write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic(path, |file| file.write_all(bytes))
+}
+
+pub fn write_atomic(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
     let parent = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    temp.write_all(bytes)?;
+    write(temp.as_file_mut())?;
     temp.as_file().sync_all()?;
     temp.persist(path)?;
     Ok(())
@@ -47,7 +54,7 @@ fn filename(key: &str) -> &'static str {
         "ports.json"
     } else if key == "presets" {
         "commands.json"
-    } else if matches!(key, "directory" | "daily") {
+    } else if matches!(key, "directory" | "log_capacity_mib") {
         "logging.json"
     } else {
         "settings.json"
@@ -70,33 +77,40 @@ fn initial_language(ui_language: u16) -> &'static str {
 }
 
 fn read_logging(shared: &Path) -> Result<Value> {
-    match fs::read(shared.join("config/logging.json")) {
+    let mut logs: Value = match fs::read(shared.join("config/logging.json")) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("logging.json: {e}")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             Ok(json!({"directory": "", "daily": false}))
         }
         Err(e) => Err(err(e)),
+    }?;
+    if logs.get("log_capacity_mib").is_none() && logs["daily"].is_boolean() {
+        logs["log_capacity_mib"] = json!(8);
     }
+    Ok(logs)
 }
 
-fn logging_options(p: &Value) -> Result<(&str, bool)> {
+fn logging_options(p: &Value) -> Result<(&str, u64)> {
     let path = p["directory"].as_str().ok_or("日志目录格式错误")?;
     if !path.is_empty() && !Path::new(path).is_absolute() {
         return Err("日志目录必须是绝对路径".into());
     }
-    let daily = p["daily"].as_bool().ok_or("日志轮转设置格式错误")?;
-    Ok((path, daily))
+    let capacity = p["log_capacity_mib"]
+        .as_u64()
+        .filter(|n| (1..=128).contains(n))
+        .ok_or("日志容量必须是 1 到 128 之间的整数（MiB）")?;
+    Ok((path, capacity))
 }
 
-pub fn logging(shared: &Path) -> Result<(PathBuf, bool)> {
+pub fn logging(shared: &Path) -> Result<(PathBuf, u64)> {
     let data = read_logging(shared)?;
-    let (path, daily) = logging_options(&data)?;
+    let (path, capacity) = logging_options(&data)?;
     let dir = if path.is_empty() {
         shared.join("logs")
     } else {
         PathBuf::from(path)
     };
-    Ok((dir, daily))
+    Ok((dir, capacity))
 }
 
 pub fn read(dir: &Path, shared: &Path) -> Result<Value> {
@@ -130,7 +144,7 @@ pub fn read(dir: &Path, shared: &Path) -> Result<Value> {
     }
     let logs = read_logging(shared)?;
     prefs["directory"] = logs["directory"].clone();
-    prefs["daily"] = logs["daily"].clone();
+    prefs["log_capacity_mib"] = logs["log_capacity_mib"].clone();
     validate(&prefs)?;
     Ok(prefs)
 }
@@ -203,6 +217,10 @@ pub fn save(dir: &Path, shared: &Path, prefs: &Value) -> Result<()> {
             if filename(key) == file {
                 data[key] = value.clone();
             }
+        }
+        if file == "logging.json" {
+            // 旧版后台要求共享配置中存在布尔字段 daily，否则无法启动。
+            data["daily"] = json!(false);
         }
         let content = serde_json::to_vec_pretty(&data).map_err(err)?;
         if fs::read(&path).ok().as_ref() != Some(&content) {
@@ -300,21 +318,41 @@ fn copies_share_only_logging_preferences() {
     write_file(&settings, br#"{"directory":"old","daily":true}"#).unwrap();
     let mut prefs = read(&a, &shared).unwrap();
     assert_eq!(prefs["directory"], "");
-    assert_eq!(prefs["daily"], false);
-    assert_eq!(logging(&shared).unwrap(), (shared.join("logs"), false));
+    assert_eq!(prefs["log_capacity_mib"], 8);
+    assert_eq!(logging(&shared).unwrap(), (shared.join("logs"), 8));
 
     prefs["theme"] = json!("dark");
     prefs["directory"] = json!(custom);
-    prefs["daily"] = json!(true);
+    prefs["log_capacity_mib"] = json!(128);
     save(&a, &shared, &prefs).unwrap();
     let local: Value = serde_json::from_slice(&fs::read(settings).unwrap()).unwrap();
-    assert!(local.get("directory").is_none() && local.get("daily").is_none());
+    assert!(local.get("directory").is_none() && local.get("log_capacity_mib").is_none());
     let other = read(&b, &shared).unwrap();
     assert_eq!(other["theme"], "light");
     assert_eq!(other["directory"], json!(custom));
-    assert_eq!(other["daily"], true);
+    assert_eq!(other["log_capacity_mib"], 128);
     write_file(&shared.join("config/settings.json"), b"invalid").unwrap();
-    assert_eq!(logging(&shared).unwrap(), (custom, true));
+    assert_eq!(logging(&shared).unwrap(), (custom, 128));
+}
+
+#[test]
+fn legacy_logging_keeps_directory_and_defaults_to_eight_mib() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join("config/logging.json");
+    let custom = root.join("custom");
+    for daily in [false, true] {
+        let legacy = json!({"directory": custom, "daily": daily});
+        write_file(&path, legacy.to_string().as_bytes()).unwrap();
+        assert_eq!(logging(root).unwrap(), (custom.clone(), 8));
+        let mut prefs = read(root, root).unwrap();
+        assert!(prefs.get("daily").is_none());
+        prefs["log_capacity_mib"] = json!(1);
+        save(root, root, &prefs).unwrap();
+        assert_eq!(logging(root).unwrap(), (custom.clone(), 1));
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["daily"], false);
+    }
 }
 
 #[test]
@@ -322,6 +360,23 @@ fn invalid_logging_preferences_do_not_fall_back_to_defaults() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let path = root.join("config/logging.json");
+    let mut prefs = read(root, root).unwrap();
+    for invalid in [
+        json!(0),
+        json!(129),
+        json!(-1),
+        json!(1.5),
+        json!("8"),
+        Value::Null,
+    ] {
+        prefs["log_capacity_mib"] = invalid;
+        assert!(save(root, root, &prefs).is_err());
+        let data =
+            json!({"directory":"","daily":false,"log_capacity_mib":prefs["log_capacity_mib"]});
+        write_file(&path, data.to_string().as_bytes()).unwrap();
+        assert!(logging(root).is_err());
+        assert!(read(root, root).is_err());
+    }
     for data in [
         "{",
         "{}",

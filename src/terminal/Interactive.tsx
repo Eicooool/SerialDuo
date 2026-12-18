@@ -146,7 +146,7 @@ export default function Interactive({ ref, ...props }: Props) {
     for (const frame of props.initial) write(frame);
     // Lazy loading or clearing the terminal must not move focus out of an editor.
     const focused = document.activeElement;
-    if (focused === document.body || focused?.matches('[role=tab][aria-selected=true]')) term.focus();
+    if (focused === document.body || focused?.matches('.term-direct[aria-pressed=true]')) term.focus();
     return () => {
       active = false;
       observer.disconnect();

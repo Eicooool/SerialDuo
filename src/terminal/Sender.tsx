@@ -1,4 +1,4 @@
-import { useRef, useState, type KeyboardEvent } from 'react';
+import { useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { ChevronUp, Send } from 'lucide-react';
 import type { Preferences } from '../bridge';
 import { useText } from '../ui/i18n';
@@ -34,6 +34,10 @@ export default function Sender({ prefs, visible, writable, commands, send, onPre
   const offset = useRef(0);
   const slots = [0, 1, 2].map(i => prefs.presets[i] || '');
   const multiline = draft.text.includes('\n');
+
+  useLayoutEffect(() => {
+    if (visible) entry.current?.focus();
+  }, [visible]);
 
   function setDraft(next: Draft) {
     offset.current = 0;

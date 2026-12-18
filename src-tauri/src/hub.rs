@@ -103,17 +103,17 @@ pub struct Hub {
     clients: Mutex<BTreeSet<String>>,
     telnet_count: Arc<AtomicUsize>,
     log_dir: PathBuf,
-    daily: bool,
+    log_capacity_mib: u64,
 }
 
 impl Hub {
-    pub fn new(log_dir: PathBuf, daily: bool) -> Self {
+    pub fn new(log_dir: PathBuf, log_capacity_mib: u64) -> Self {
         Self {
             ports: Mutex::default(),
             clients: Mutex::default(),
             telnet_count: Arc::default(),
             log_dir,
-            daily,
+            log_capacity_mib,
         }
     }
 
@@ -178,7 +178,7 @@ impl Hub {
             config,
             device,
             &self.log_dir,
-            self.daily,
+            self.log_capacity_mib,
             self.telnet_count.clone(),
         )?;
         let mut state = port.snapshot();
@@ -197,9 +197,10 @@ impl Hub {
                 .values()
                 .map(|p| p.snapshot())
                 .collect();
-            return Ok(
-                json!({"available": available, "open": open, "mcp_clients": *self.clients.lock().unwrap()}),
-            );
+            return Ok(json!({
+                "available": available, "open": open, "mcp_clients": *self.clients.lock().unwrap(),
+                "log_capacity_mib": self.log_capacity_mib
+            }));
         }
         let name = name(text(args, "port", None)?)?;
         if op == "open_port" {

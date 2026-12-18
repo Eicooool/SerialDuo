@@ -371,8 +371,8 @@ function App() {
         await persist(p => ({ ...p, ...value }));
         close();
         if (logsChanged && hub.idle) await hub.service('restart');
-        else if (logsChanged) notify(textFor(value.language)('设置已保存。日志路径和轮转方式将在下次启动后台时生效。',
-          'Settings saved. Log folder and rotation changes take effect next time the service starts.'));
+        else if (logsChanged) notify(textFor(value.language)('设置已保存。日志目录和容量将在下次启动后台时生效。',
+          'Settings saved. Log folder and capacity changes take effect next time the service starts.'));
       }} />}
     {modal?.kind === 'manage' && modalItem?.connected && <Clients item={modalItem} hub={hub} onClose={close} />}
     {modal?.kind === 'disconnect' && modalItem && <Dialog title={t('断开连接', 'Disconnect')} onClose={close}>

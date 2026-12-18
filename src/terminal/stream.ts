@@ -10,6 +10,8 @@ export interface Frame {
 export interface History {
   lines: {time: string; text: string}[];
   truncated: boolean;
+  before?: string | null;
+  incomplete?: boolean;
 }
 
 export interface ReadResult {
@@ -89,7 +91,7 @@ export class Capture {
 }
 
 export function gapMessage(lost: number, t: Text) {
-  return t(`[实时缓冲区已覆盖 ${lost} 字节，请查历史]`, `[Live buffer overrun: ${lost} bytes lost. Check History.]`);
+  return t(`[实时缓冲区已覆盖 ${lost} 字节，按 Ctrl+F 后选择「搜索历史」]`, `[Live buffer overrun: ${lost} bytes lost. Press Ctrl+F and select Search history.]`);
 }
 
 export function renderLog(frames: Frame[], history: History | null, encoding: Preferences['encoding'],
@@ -103,6 +105,7 @@ export function renderLog(frames: Frame[], history: History | null, encoding: Pr
   }
   if (history) {
     for (const line of history.lines) row(stamp(new Date(line.time), true), line.text);
+    return rows.join('');
   } else {
     let decode = decoder(encoding);
     let partial = '', started = '', cr = false;

@@ -298,7 +298,6 @@ button, input { font: inherit; }
 .pref-heading, .toggle-row { justify-content: space-between; }
 .pref-heading small { gap: 5px; }
 .toggle-row { cursor: pointer; }
-.toggle-row > span { display: flex; flex-direction: column; gap: 2px; }
 .toggle-row input {
   appearance: none; width: 36px; height: 20px; margin: 0;
   background: var(--border-control); border-radius: 10px; cursor: pointer;
@@ -316,6 +315,12 @@ button, input { font: inherit; }
 .pref-row { gap: 12px; }
 .pref-row .encoding { width: 124px; }
 .pref-row > span { margin-left: auto; }
+.pref-row > input {
+  width: 84px; height: 32px; padding: 0 8px; border: 1px solid var(--border-control); border-radius: 8px;
+  background: var(--surface); color: inherit; outline-color: #f7a889;
+}
+.pref-row > input[aria-invalid=true] { border-color: var(--danger-ink); }
+.pref-row > input[aria-invalid=true] ~ small { color: var(--danger-ink); }
 .stepper {
   display: flex; align-items: center; border-radius: 8px; border: 1px solid var(--border-light);
   width: 126px; justify-content: space-between; font: 14px Consolas, monospace;
