@@ -27,9 +27,20 @@
     { "name": "search_history", "description": "Search saved serial output and page through older matches, even after disconnecting" },
     { "name": "send", "description": "Write text once without adding a newline or waiting for a reply" },
     { "name": "send_bytes", "description": "Decode Base64 and write the exact bytes once to an open port" },
-    { "name": "execute", "description": "Send a command and wait for a literal marker in shared output, optionally saving long captures locally" },
+    { "name": "execute", "description": "Write once and watch for markers, a regular expression or an idle interval, with optional capture" },
     { "name": "lock_port", "description": "Reserve writes for this session while others keep reading" },
-    { "name": "unlock_port", "description": "Release this session's write lock and keep the port open for shared use" }
+    { "name": "unlock_port", "description": "Release this session's write lock and keep the port open for shared use" },
+    { "name": "wait_for", "description": "Wait for new serial output without sending input" },
+    { "name": "control_lines", "description": "Set modem lines or perform a reset pulse sequence" },
+    { "name": "send_break", "description": "Assert UART BREAK for a bounded interval" },
+    { "name": "reconfigure_port", "description": "Apply new settings to an idle serial handle" },
+    { "name": "suspend_port", "description": "Release the hardware for an external tool while preserving the shared session" },
+    { "name": "resume_port", "description": "Verify device identity and resume a suspended session" },
+    { "name": "read_capture", "description": "Read a page of a saved capture" },
+    { "name": "search_capture", "description": "Search a capture with line context and byte offsets" },
+    { "name": "get_screen_snapshot", "description": "Inspect normalized screen lines and the current prompt" },
+    { "name": "diff_boots", "description": "Compare two boot cycles and report new errors" },
+    { "name": "add_marker", "description": "Mark the journal and optionally save an incident report" }
   ],
   "compatibility": { "platforms": ["win32"] }
 }

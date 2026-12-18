@@ -273,3 +273,26 @@ fn utf8_soft_wrap_never_splits_a_character_or_exceeds_16_kib() {
         input
     );
 }
+
+#[test]
+fn failed_rotation_can_retry_on_a_smaller_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut logs = cfg(&tmp);
+    logs.segment = 1024;
+    let (mut ring, _, _) = Ring::open(logs, "COM1").unwrap();
+    ring.write(event(1, EventKind::Rx, 1), b"a").unwrap();
+    let next = segment(&ring.dir, 2);
+    fs::create_dir(&next).unwrap();
+    assert!(ring
+        .write(event(2, EventKind::Rx, 1025), &[b'x'; 1024])
+        .is_err());
+    fs::remove_dir(&next).unwrap();
+    ring.write(event(3, EventKind::Rx, 1026), b"b").unwrap();
+    ring.flush(true).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<JournalEvent>(&fs::read(next).unwrap())
+            .unwrap()
+            .seq,
+        3
+    );
+}

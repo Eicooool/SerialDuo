@@ -90,6 +90,11 @@ struct Segment {
 }
 fn files(root: &Path, port: &str) -> Result<Vec<Segment>> {
     let dir = root.join(hub::name(port)?);
+    for path in [&dir, &dir.join("segments")] {
+        if fs::symlink_metadata(path).is_ok_and(|m| !m.is_dir() || hub::reparse(&m)) {
+            return Err(io::Error::other("Unsafe journal directory").into());
+        }
+    }
     let mut paths = vec![
         (-1, dir.join("previous.jsonl")),
         (0, dir.join("events.jsonl")),
@@ -434,6 +439,15 @@ fn scan(
     )?;
     flush(&mut emit, &mut partial, first, origin.as_ref(), false)?;
     Ok(incomplete || bad)
+}
+
+pub fn visit(
+    root: &Path,
+    args: &Value,
+    reverse: bool,
+    mut emit: impl FnMut(Value) -> Result<bool>,
+) -> Result<bool> {
+    scan(root, args, reverse, |_, line| emit(line))
 }
 
 pub fn search(root: &Path, args: &Value) -> Result<Value> {

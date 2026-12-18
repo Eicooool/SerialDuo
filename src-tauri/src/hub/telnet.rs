@@ -1,4 +1,7 @@
-use super::{ErrorCode::WriteLocked, Port, Request};
+use super::{
+    ErrorCode::{PortSuspended, WriteLocked},
+    Port, Request,
+};
 use serde_json::json;
 use std::{io, net::Ipv4Addr, sync::Arc, time::Duration};
 use tokio::{
@@ -107,6 +110,7 @@ pub(super) fn serve(
                     owner: id,
                     id: 0,
                     cancel: stop.clone(),
+                    received: Default::default(),
                 };
                 let _ = session(&port, &request, socket, cursor, raw, read_only, guard).await;
                 port.leave(&request.owner);
@@ -144,7 +148,7 @@ async fn session(
         let payload = tokio::select! {
             _=req.cancel.cancelled()=>break,
             _=async {if let Some(t)=deadline{tokio::time::sleep_until(t).await;}},if deadline.is_some()=>guard.release(),
-            data=port.read(cursor,16384,Duration::from_secs(3600),req,false)=>{
+            data=port.terminal_read(cursor,req)=>{
                 let Ok(chunk)=data else{break;};
                 cursor=chunk.next;
                 if !chunk.bytes.is_empty(){
@@ -193,6 +197,9 @@ async fn session(
             from = to;
         }
         if let Some(e) = error {
+            if e.code == PortSuspended {
+                continue;
+            }
             if raw {
                 break;
             }

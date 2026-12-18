@@ -60,7 +60,9 @@ impl Events {
         cancel: CancellationToken,
     ) -> Result<mpsc::Receiver<Arc<StreamFrame>>> {
         if !args.is_object()
-            || !matches!(args["mode"].as_str(), Some("full" | "alerts_only") | None)
+            || args
+                .get("mode")
+                .is_some_and(|v| !matches!(v.as_str(), Some("full" | "alerts_only")))
             || ["ports", "events"].iter().any(|k| {
                 args.get(k).is_some_and(|v| {
                     v.as_array()
@@ -86,7 +88,24 @@ impl Events {
         Ok(rx)
     }
     pub fn remove(&self, id: &str) {
-        self.0.lock().remove(id);
+        if let Some(old) = self.0.lock().remove(id) {
+            old.cancel.cancel();
+        }
+    }
+    pub fn request_approval(&self, port: &str, data: Value) -> Option<CancellationToken> {
+        let guard = self.0.lock();
+        let gui = guard.get("gui")?;
+        let frame = StreamFrame {
+            event: "approval_request".into(),
+            ts_ms: now(),
+            port: port.into(),
+            data,
+        };
+        if gui.cancel.is_cancelled() || !gui.accepts(&frame) {
+            return None;
+        }
+        gui.tx.try_send(Arc::new(frame)).ok()?;
+        Some(gui.cancel.clone())
     }
     pub fn drain(&self, id: &str) {
         if let Some(sub) = self.0.lock().get_mut(id) {

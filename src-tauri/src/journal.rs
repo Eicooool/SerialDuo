@@ -7,7 +7,7 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::DateTime;
-pub use history::{export_log, search, strip_ansi};
+pub use history::{export_log, matcher, search, strip_ansi, visit};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -115,6 +115,9 @@ fn segment(dir: &Path, n: u64) -> PathBuf {
 }
 
 fn open_shared(path: &Path, append: bool) -> io::Result<File> {
+    if fs::symlink_metadata(path).is_ok_and(|m| hub::reparse(&m)) {
+        return Err(io::Error::other("Unsafe journal file"));
+    }
     let mut options = OpenOptions::new();
     options.read(true).append(append).create(append);
     #[cfg(windows)]
@@ -123,9 +126,15 @@ fn open_shared(path: &Path, append: bool) -> io::Result<File> {
         use windows_sys::Win32::Storage::FileSystem::{
             FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
         };
-        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+        options
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    options.open(path)
+    let file = options.open(path)?;
+    if hub::reparse(&file.metadata()?) {
+        return Err(io::Error::other("Unsafe journal file"));
+    }
+    Ok(file)
 }
 
 struct Ring {
@@ -224,7 +233,7 @@ impl Ring {
         row.push(b'\n');
         let len = row.len() as u64;
         let (n, size) = *self.files.back().unwrap();
-        if size > 0 && size + len > self.cfg.segment {
+        if self.writer.is_none() || size > 0 && size + len > self.cfg.segment {
             self.flush(true)?;
             self.writer.take();
             let file = open_shared(&segment(&self.dir, n + 1), true)?;

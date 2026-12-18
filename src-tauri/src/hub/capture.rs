@@ -51,7 +51,7 @@ pub(crate) fn safe_dir(root: &Path, port: &str, leaf: &str, create: bool) -> io:
     }
     Ok(root.join(port).join(leaf))
 }
-pub(super) fn reparse(meta: &fs::Metadata) -> bool {
+pub(crate) fn reparse(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -232,6 +232,233 @@ impl Output {
     }
 }
 
+fn valid_id(id: &str) -> bool {
+    static CAPTURE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^[0-9]{8}-[0-9]{6}-[a-f0-9]{32}$").unwrap()
+    });
+    CAPTURE.is_match(id)
+}
+pub(super) fn list(root: &Path, port: &str) -> Result<Vec<Value>> {
+    let dir = match safe_dir(root, port, "captures", false) {
+        Ok(path) => path,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut output = Vec::new();
+    for (time, path, len) in entries(&dir)?.into_iter().rev() {
+        let Some(id) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| valid_id(s))
+        else {
+            continue;
+        };
+        output.push(json!({"capture_id":id,"total_bytes":len,"ts_ms":chrono::DateTime::<chrono::Utc>::from(time).timestamp_millis(),
+            "capture_path":format!("{port}/captures/{id}.log"),"capture_abs_path":path}));
+    }
+    Ok(output)
+}
+pub(crate) fn open_file(path: &Path) -> io::Result<fs::File> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || reparse(&meta) {
+        return Err(io::Error::other("Unsafe file"));
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path)?;
+    let opened = file.metadata()?;
+    if !opened.is_file() || reparse(&opened) {
+        return Err(io::Error::other("Unsafe file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != opened.dev() || meta.ino() != opened.ino() {
+            return Err(io::Error::other("File identity changed"));
+        }
+    }
+    Ok(file)
+}
+pub(super) fn call(root: &Path, op: &str, args: &Value, req: &super::Request) -> Result<Value> {
+    use super::{number, text};
+    use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+    let port = text(args, "port", None)?;
+    if op == "list_captures" {
+        return Ok(json!({"port":port,"captures":list(root,port)?}));
+    }
+    if op == "prune_captures" {
+        let keep = number(
+            args,
+            "keep",
+            0,
+            1000000,
+            if args.get("older_than_days").is_some() {
+                0
+            } else {
+                10
+            },
+        )?;
+        let days = number(args, "older_than_days", 0, 365000, 0)?;
+        let before = super::now() - (days as i64) * 86_400_000;
+        let _guard = PUBLISH.lock();
+        let mut removed = Vec::new();
+        for entry in list(root, port)?.into_iter().skip(keep as usize) {
+            req.check()?;
+            if entry["ts_ms"].as_i64().unwrap() <= before {
+                let dir = safe_dir(root, port, "captures", false)?;
+                let id = entry["capture_id"].as_str().unwrap();
+                fs::remove_file(dir.join(format!("{id}.log")))?;
+                removed.push(entry["capture_id"].clone());
+            }
+        }
+        return Ok(json!({"port":port,"removed":removed}));
+    }
+    let id = text(args, "capture_id", None)?;
+    if !valid_id(id) {
+        return Err(ErrorPayload::invalid(
+            "capture_id",
+            "invalid capture identifier",
+        ));
+    }
+    let mut file = safe_dir(root, port, "captures", false)
+        .and_then(|p| open_file(&p.join(format!("{id}.log"))))
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                CaptureNotFound.error("Capture not found", json!({"port":port,"capture_id":id}))
+            } else {
+                ErrorPayload::io(port, e)
+            }
+        })?;
+    let len = file.metadata()?.len();
+    if len > FILE_LIMIT {
+        return Err(quota(FILE_LIMIT));
+    }
+    let encoding = text(args, "encoding", Some("utf-8"))?;
+    let render = |data: &[u8]| -> Result<String> {
+        let s = decode(data, encoding)?;
+        Ok(if args["strip_ansi"] != false {
+            strip_ansi(&s)
+        } else {
+            s
+        })
+    };
+    let mut result = json!({"port":port,"capture_id":id});
+    if op != "search_capture" {
+        let offset = number(args, "offset_bytes", 0, len, 0)?;
+        let max = number(args, "max_bytes", 1, PAGE as u64, 16384)?;
+        file.seek(SeekFrom::Start(offset))?;
+        let summary = op == "capture_summary";
+        let mut bytes = vec![0; (len - offset).min(if summary { 4096 } else { max }) as usize];
+        file.read_exact(&mut bytes)?;
+        let next = offset + bytes.len() as u64;
+        result["total_bytes"] = json!(len);
+        let mut body = render(&bytes)?;
+        if summary {
+            if next < len {
+                let start = next.max(len.saturating_sub(4096));
+                if start > next {
+                    body.push_str("\n…\n");
+                }
+                file.seek(SeekFrom::Start(start))?;
+                bytes.resize((len - start) as usize, 0);
+                file.read_exact(&mut bytes)?;
+                body.push_str(&render(&bytes)?);
+            }
+            result["text"]=json!(format!("{id} ({len} bytes)\n{body}\nUse read_capture or search_capture for the full capture."));
+        } else {
+            result["text"] = json!(body);
+            result["offset_bytes"] = json!(offset);
+            result["next_offset_bytes"] = json!(next);
+            result["has_more"] = json!(next < len);
+            if args["include_base64"] == true {
+                result["base64"] = json!(STANDARD.encode(bytes));
+            }
+        }
+        return Ok(result);
+    }
+    if !(1..=256).contains(&text(args, "keyword", None)?.chars().count()) {
+        return Err(ErrorPayload::invalid(
+            "keyword",
+            "expected 1..256 characters",
+        ));
+    }
+    let query = crate::journal::matcher(args)?;
+    let context = number(args, "context_lines", 0, 10, 2)? as usize;
+    let limit = number(args, "limit", 1, 200, 50)? as usize;
+    let mut reader = BufReader::with_capacity(PAGE, file);
+    let mut before = std::collections::VecDeque::new();
+    let mut hits: Vec<Value> = Vec::new();
+    let (mut total, mut line_no, mut offset) = (0u64, 1u64, 0u64);
+    let mut line = Vec::new();
+    let mut budget = 256 * 1024usize;
+    let mut matched_line = false;
+    let mut first_chunk = String::new();
+    let mut line_start = 0;
+    // A 256-character literal can span two reads. Keep overlap without buffering a whole line.
+    while offset < len {
+        req.check()?;
+        let n = reader
+            .by_ref()
+            .take((len - offset).min(PAGE as u64))
+            .read_until(b'\n', &mut line)?;
+        if n == 0 {
+            break;
+        }
+        let body = render(&line)?;
+        let body = body.trim_end_matches(['\n', '\r']);
+        if offset == line_start && context != 0 {
+            first_chunk = body.chars().take(4096).collect();
+            for hit in hits.iter_mut().rev().take(context) {
+                if line_no <= hit["line_number"].as_u64().unwrap() + context as u64
+                    && budget >= first_chunk.len()
+                {
+                    budget -= first_chunk.len();
+                    hit["after"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!(first_chunk));
+                }
+            }
+        }
+        if !matched_line {
+            if let Some(found) = query.find(body) {
+                total += 1;
+                matched_line = true;
+                let start = body.floor_char_boundary(found.start().saturating_sub(1024));
+                let shown = body[start..].chars().take(4096).collect::<String>();
+                let cost = shown.len() + before.iter().map(String::len).sum::<usize>();
+                if hits.len() < limit && budget >= cost {
+                    budget -= cost;
+                    hits.push(json!({"line_number":line_no,"byte_offset":line_start,"text":shown,"before":before,"after":[]}));
+                }
+            }
+        }
+        offset += n as u64;
+        if line.last() == Some(&b'\n') {
+            if context > 0 {
+                if before.len() == context {
+                    before.pop_front();
+                }
+                before.push_back(std::mem::take(&mut first_chunk));
+            }
+            line_no += 1;
+            line_start = offset;
+            matched_line = false;
+            line.clear();
+        } else {
+            line.drain(..line.len().saturating_sub(4096));
+        }
+    }
+    result["total_matches"] = json!(total);
+    result["truncated"] = json!(total > hits.len() as u64);
+    result["matches"] = json!(hits);
+    Ok(result)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,6 +494,37 @@ mod tests {
             CaptureQuotaExceeded
         );
     }
+    #[test]
+    fn search_keeps_context_and_matches_across_pages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = safe_dir(tmp.path(), "COM3", "captures", true).unwrap();
+        let id = "20261217-100000-0123456789abcdef0123456789abcdef";
+        fs::write(
+            dir.join(format!("{id}.log")),
+            format!(
+                "before\n{}跨页标记{}\nafter",
+                "x".repeat(PAGE - 2),
+                "q".repeat(PAGE)
+            ),
+        )
+        .unwrap();
+        let args = json!({"port":"COM3","capture_id":id,"keyword":"跨页标记","context_lines":1});
+        let req = super::super::Request {
+            owner: "cli:test".into(),
+            id: 1,
+            cancel: Default::default(),
+            received: Default::default(),
+        };
+        let out = call(tmp.path(), "search_capture", &args, &req).unwrap();
+        assert_eq!(out["total_matches"], 1);
+        let hit = &out["matches"][0];
+        assert!(hit["text"].as_str().unwrap().contains("跨页标记"));
+        assert_eq!(hit["line_number"], 2);
+        assert_eq!(hit["byte_offset"], 7);
+        assert_eq!(hit["before"], json!(["before"]));
+        assert_eq!(hit["after"], json!(["after"]));
+    }
+
     #[test]
     fn default_quota_evicts_only_oldest() {
         let tmp = tempfile::tempdir().unwrap();

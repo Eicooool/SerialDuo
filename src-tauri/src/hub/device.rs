@@ -132,6 +132,7 @@ mod windows {
 
     pub(super) struct Serial {
         file: OwnedHandle,
+        cancelled: std::sync::atomic::AtomicBool,
         rx: OwnedHandle,
         tx: OwnedHandle,
     }
@@ -228,6 +229,7 @@ mod windows {
             apply_serial_config(raw, config)?;
             Ok(Self {
                 file,
+                cancelled: Default::default(),
                 rx: event()?,
                 tx: event()?,
             })
@@ -239,6 +241,11 @@ mod windows {
             write: Option<(Duration, &CancellationToken)>,
             start: impl FnOnce(*mut OVERLAPPED) -> i32,
         ) -> io::Result<usize> {
+            if self.cancelled.load(std::sync::atomic::Ordering::Acquire)
+                || write.is_some_and(|(_, c)| c.is_cancelled())
+            {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
             let mut operation = OVERLAPPED {
                 hEvent: event.as_raw_handle(),
                 ..Default::default()
@@ -247,6 +254,12 @@ mod windows {
                 let error = io::Error::last_os_error();
                 if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
                     return Err(error);
+                }
+            }
+            // Close the race between CancelIoEx and submission of this OVERLAPPED.
+            if self.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                unsafe {
+                    CancelIoEx(self.file.as_raw_handle(), &operation);
                 }
             }
             if let Some((timeout, cancel)) = write {
@@ -303,6 +316,23 @@ mod windows {
             })
         }
 
+        fn configure(&self, config: &Config) -> io::Result<()> {
+            apply_serial_config(self.file.as_raw_handle(), config)
+        }
+        fn control(&self, dtr: Option<bool>, rts: Option<bool>) -> io::Result<()> {
+            for flag in [
+                dtr.map(|b| if b { SETDTR } else { CLRDTR }),
+                rts.map(|b| if b { SETRTS } else { CLRRTS }),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if unsafe { EscapeCommFunction(self.file.as_raw_handle(), flag) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        }
         fn set_break(&self, active: bool) -> io::Result<()> {
             let raw = self.file.as_raw_handle();
             if unsafe {
@@ -318,6 +348,8 @@ mod windows {
             Ok(())
         }
         fn cancel(&self) {
+            self.cancelled
+                .store(true, std::sync::atomic::Ordering::Release);
             unsafe {
                 CancelIoEx(self.file.as_raw_handle(), null());
             }

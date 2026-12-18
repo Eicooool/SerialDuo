@@ -14,10 +14,11 @@ function Build-SerialDuoHeadless([ValidateSet('cli', 'mcp')][string]$Kind) {
     $features = @()
     if ($Kind -eq 'mcp') { $features = @('--features','headless-gui-subsystem') }
     $target = 'x86_64-pc-windows-msvc'
-    cargo build --locked --release --manifest-path $manifest --target $target --no-default-features @features | Out-Host
+    # Limit call-site expansion in the final binary while keeping ThinLTO and opt-level 3.
+    cargo rustc --locked --release --manifest-path $manifest --target $target --no-default-features @features -- -Cllvm-args=-inline-threshold=20 | Out-Host
     if ($LASTEXITCODE) { throw "Build failed for $Kind" }
     $exe = Get-Item -LiteralPath "$root\src-tauri\target\$target\release\SerialDuo.exe"
-    if ($exe.Length -gt 4MB) { throw "$Kind binary exceeds 4 MiB ($($exe.Length) bytes)" }
+    if ($exe.Length -gt 4000000) { throw "$Kind binary exceeds 4 MB ($($exe.Length) bytes)" }
     $pe = [IO.File]::ReadAllBytes($exe.FullName)
     $subsystem = [BitConverter]::ToUInt16($pe, [BitConverter]::ToInt32($pe, 60) + 92)
     if (($Kind -eq 'cli' -and $subsystem -ne 3) -or ($Kind -eq 'mcp' -and $subsystem -ne 2)) {

@@ -27,7 +27,7 @@ try {
             } finally { $stream.Dispose() }
         }
     } finally { $zip.Dispose() }
-    if ((Get-Item -LiteralPath $stage).Length -gt 4MB) { throw 'MCPB exceeds 4 MiB' }
+    if ((Get-Item -LiteralPath $stage).Length -gt 4000000) { throw 'MCPB exceeds 4 MB' }
     $archive = [IO.Compression.ZipFile]::OpenRead($stage)
     try {
         if ($archive.Entries.Count -ne $files.Count) { throw 'Unexpected MCPB contents' }
@@ -49,6 +49,9 @@ try {
         $json = [IO.File]::ReadAllText($server)
         if (($json | ConvertFrom-Json).version -ne $version) { throw 'Registry version mismatch' }
         [IO.File]::WriteAllText($server, ($json -replace '"fileSha256": "[a-f0-9]*"', ('"fileSha256": "' + $sha + '"')), $utf8)
+        if (([IO.File]::ReadAllText($server) | ConvertFrom-Json).packages[0].fileSha256 -ne $sha) {
+            throw 'Registered MCPB digest did not update'
+        }
     }
     Get-FileHash -LiteralPath $output
 } finally {

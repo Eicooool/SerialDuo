@@ -12,7 +12,7 @@
     {
       "registryType": "mcpb",
       "identifier": "https://github.com/Eicooool/SerialDuo/releases/download/v3.0.0/serialduo-mcp-win32.mcpb",
-      "fileSha256": "93c525c2e7a47e53700dbcdbf72296e5dd36c05858b25e6588e7963f247a2de0",
+      "fileSha256": "ed94e135694c6d84ec5e74befe84e5c7b03329f63e84cbab6b9150ae56fa44cb",
       "transport": { "type": "stdio" }
     }
   ]

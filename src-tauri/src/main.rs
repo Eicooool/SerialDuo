@@ -78,15 +78,19 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let result = runtime.block_on(async {
+    let result: hub::Result<i32> = runtime.block_on(async {
         match command {
             "serve" => cli::serve(&args[1..]).await.map(|_| 0),
             "mcp" if args.len() == 1 => mcp::run().await.map(|_| 0),
+            #[cfg(all(feature = "headless-gui-subsystem", not(feature = "desktop")))]
+            _ => Err("Use mcp or serve".into()),
+            #[cfg(any(not(feature = "headless-gui-subsystem"), feature = "desktop"))]
             _ => cli::run(&args).await,
         }
     });
     match result {
-        Ok(code) => ExitCode::from(code),
+        Ok(code) if !(0..=255).contains(&code) => std::process::exit(code),
+        Ok(code) => ExitCode::from(code as u8),
         Err(e) => {
             if command == "serve" {
                 report(command, &e.to_string());

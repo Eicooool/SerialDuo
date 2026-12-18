@@ -14,6 +14,7 @@ fn request(owner: &str) -> Request {
         owner: owner.into(),
         id: 1,
         cancel: CancellationToken::new(),
+        received: Default::default(),
     }
 }
 fn connect(hub: &Hub, id: &str) {
@@ -790,6 +791,7 @@ fn queue_is_bounded_and_cancelled_waiters_never_reach_the_driver() {
                 owner: "gui".into(),
                 id: 42,
                 cancel,
+                received: Default::default(),
             };
             p.write(&req, "send", vec![1], None).await
         })
@@ -851,4 +853,488 @@ fn short_writes_continue_until_all_bytes_are_accepted() {
         .unwrap();
     assert_eq!(out["written"], 65536);
     assert_eq!(*device.0.lock(), data);
+}
+
+#[test]
+fn external_writes_fail_closed_and_session_grants_never_bypass_danger_rules() {
+    let rig = Rig::new();
+    let policy = |label: &str| {
+        rig.call("gui", "set_permission_policy", json!({"policy":label}))
+            .unwrap();
+    };
+    let send = |text: &str| rig.call("mcp:test", "send", json!({"text":text}));
+    policy("read_only");
+    assert_eq!(send("noop").unwrap_err().code, PermissionDenied);
+    assert_eq!(
+        rig.call("cli:a", "send_break", json!({})).unwrap_err().code,
+        PermissionDenied
+    );
+    assert_eq!(
+        rig.call(
+            "mcp:test",
+            "set_permission_policy",
+            json!({"policy":"shared"})
+        )
+        .unwrap_err()
+        .code,
+        PermissionDenied
+    );
+    policy("approve_write");
+    assert_eq!(send("echo 1").unwrap_err().details["reason"], "no_gui");
+    policy("shared");
+    for text in [
+        "mkfs.ext4",
+        "flash_erase",
+        "rm -rf /",
+        "dd if=/dev/zero",
+        "FORMAT",
+        "erase_all",
+    ] {
+        assert_eq!(send(text).unwrap_err().code, ApprovalDenied);
+    }
+    assert!(rig.device.writes.lock().is_empty());
+    send("flash_").unwrap();
+    assert_eq!(send("erase\r").unwrap_err().code, ApprovalDenied);
+    rig.call("gui", "send", json!({"text":"\r"})).unwrap();
+    policy("approve_write");
+    let mut stream = rig
+        .hub
+        .sessions
+        .events
+        .subscribe(
+            "gui",
+            json!({"events":["approval_request","approval_resolved"]}),
+            CancellationToken::new(),
+        )
+        .unwrap();
+    let mut decide = |text: &str, decision: &str, danger: bool| {
+        thread::scope(|scope| {
+            let pending = scope.spawn(|| send(text));
+            let event = stream.blocking_recv().unwrap();
+            assert_eq!(event.event, "approval_request");
+            assert_eq!(event.data["matched_danger_rule"].is_string(), danger);
+            let decision = json!({"approval_id":event.data["approval_id"],"decision":decision});
+            assert_eq!(
+                rig.call("cli:other", "resolve_approval", decision.clone())
+                    .unwrap_err()
+                    .code,
+                PermissionDenied
+            );
+            rig.call("gui", "resolve_approval", decision).unwrap();
+            assert_eq!(stream.blocking_recv().unwrap().event, "approval_resolved");
+            pending.join().unwrap()
+        })
+    };
+    assert_eq!(
+        decide("noop", "deny", false).unwrap_err().details["reason"],
+        "user_rejected"
+    );
+    decide("once\r", "allow_once", false).unwrap();
+    decide("start\r", "allow_session", false).unwrap();
+    send("ok\r").unwrap();
+    assert_eq!(
+        decide("mkfs\r", "deny", true).unwrap_err().code,
+        ApprovalDenied
+    );
+    rig.hub.disconnect("mcp:test");
+    thread::scope(|scope| {
+        let pending = scope.spawn(|| send("disconnected"));
+        assert_eq!(stream.blocking_recv().unwrap().event, "approval_request");
+        rig.hub.sessions.events.remove("gui");
+        assert_eq!(
+            pending.join().unwrap().unwrap_err().details["reason"],
+            "no_gui"
+        );
+    });
+    assert_eq!(
+        rig.device.writes.lock().concat(),
+        b"flash_\ronce\rstart\rok\r"
+    );
+    assert_eq!(rig.state()["pending_writes"], 0);
+}
+
+#[test]
+fn exclusive_takeover_is_atomic_while_idle() {
+    let rig = Rig::new();
+    let lock = rig
+        .call("mcp:a", "lock_port", json!({"ttl_seconds":10}))
+        .unwrap();
+    let before = lock["expires_at_ms"].as_i64().unwrap();
+    assert!(before > now() + 8000);
+    assert_eq!(
+        rig.call("cli:b", "lock_port", json!({"force_takeover":true}))
+            .unwrap_err()
+            .code,
+        PermissionDenied
+    );
+    thread::sleep(Duration::from_millis(12));
+    rig.call("mcp:a", "send", json!({"text":"test"})).unwrap();
+    assert!(rig.state()["write_lock_expires_at_ms"].as_i64().unwrap() > before);
+    let mut rx = rig
+        .hub
+        .sessions
+        .events
+        .subscribe(
+            "observer",
+            json!({"events":["lock_revoked"]}),
+            CancellationToken::new(),
+        )
+        .unwrap();
+    let takeover = rig
+        .call("gui", "lock_port", json!({"force_takeover":true}))
+        .unwrap();
+    assert!(takeover["expires_at_ms"].is_null());
+    assert_eq!(rig.state()["permission_policy"], "exclusive");
+    assert_eq!(
+        rx.blocking_recv().unwrap().data,
+        json!({"previous_holder":"mcp:a","new_holder":"gui"})
+    );
+    assert_eq!(
+        rig.call("mcp:a", "send", json!({"text":"never"}))
+            .unwrap_err()
+            .code,
+        WriteLocked
+    );
+    rig.call("gui", "send", json!({"text":"ok"})).unwrap();
+}
+
+#[test]
+fn hardware_control_suspend_and_hwid_failure_preserve_the_session() {
+    let rig = Rig::new();
+    let start = rig.state();
+    rig.feed(b"sample");
+    wait(|| rig.state()["rx_bytes"] == 6);
+    let reconfigured = rig
+        .call(
+            "gui",
+            "reconfigure_port",
+            json!({"baudrate":9600,"flow_control":"rtscts"}),
+        )
+        .unwrap();
+    assert_eq!(reconfigured["config"]["baudrate"], 9600);
+    assert_eq!(
+        rig.call("gui", "control_lines", json!({"rts":true}))
+            .unwrap_err()
+            .code,
+        InvalidParams
+    );
+    rig.call("gui", "reconfigure_port", json!({"flow_control":"none"}))
+        .unwrap();
+    let output = rig
+        .call(
+            "gui",
+            "control_lines",
+            json!({"steps":[{"dtr":true,"rts":false,"hold_ms":10}]}),
+        )
+        .unwrap();
+    assert_eq!(output["dtr"], true);
+    assert_eq!(output["boot_id"], 2);
+    assert_eq!(
+        rig.call("gui", "send_break", json!({"duration_ms":50}))
+            .unwrap()["boot_id"],
+        3
+    );
+    let mut telnet = rig.client();
+    thread::scope(|scope| {
+        let pending = scope.spawn(|| rig.call("mcp:b", "wait_for", json!({"expect":"never"})));
+        wait(|| rig.state()["active_executions"].as_array().unwrap().len() == 1);
+        assert_eq!(
+            rig.call("cli:a", "suspend_port", json!({"reason":"test"}))
+                .unwrap_err()
+                .code,
+            PortBusy
+        );
+        assert_eq!(
+            rig.call(
+                "mcp:a",
+                "suspend_port",
+                json!({"force":true,"reason":"test"})
+            )
+            .unwrap_err()
+            .code,
+            PermissionDenied
+        );
+        let response = rig
+            .call("gui", "suspend_port", json!({"reason":"test","force":true}))
+            .unwrap();
+        assert_eq!(response["suspended"], true);
+        assert_eq!(pending.join().unwrap().unwrap()["outcome"], "suspended");
+    });
+    telnet.write_all(b"no").unwrap();
+    let output = rig.call("cli:reader", "read_output", json!({})).unwrap();
+    assert_eq!(output["text"], "sample");
+    assert_eq!(output["suspended"], true);
+    assert_eq!(output["connected"], false);
+    assert_eq!(
+        rig.call("gui", "send", json!({"text":"x"}))
+            .unwrap_err()
+            .code,
+        PortSuspended
+    );
+    assert_eq!(rig.state()["epoch"], start["epoch"]);
+    assert_eq!(rig.state()["telnet"], start["telnet"]);
+    assert_eq!(rig.state()["terminal_clients"], 1);
+    #[cfg(not(feature = "test-loopback"))]
+    {
+        assert_eq!(
+            rig.call("gui", "resume_port", json!({})).unwrap_err().code,
+            HwidMismatch
+        );
+        assert_eq!(rig.state()["suspended"], true);
+    }
+}
+#[test]
+fn waits_are_read_only_echo_is_ignored_and_exclusive_is_scoped() {
+    let rig = Rig::new();
+    thread::scope(|scope| {
+        let pending = scope.spawn(|| {
+            rig.call(
+                "mcp:a",
+                "execute",
+                json!({"text":"ready","expect_regex":"rea.dy|ready","exclusive":true}),
+            )
+        });
+        wait(|| rig.state()["write_sequence"] == 1);
+        assert_eq!(rig.state()["write_lock"], "mcp:a");
+        rig.feed(b"ready\r\n");
+        wait(|| rig.state()["rx_bytes"] == 7);
+        assert!(!pending.is_finished());
+        rig.feed(b"\x1b[33mready\x1b[0m");
+        assert_eq!(pending.join().unwrap().unwrap()["outcome"], "matched");
+    });
+    assert!(rig.state()["write_lock"].is_null());
+    let cursor = rig.state()["cursor_start"].clone();
+    let out = rig
+        .call(
+            "mcp:a",
+            "wait_for",
+            json!({"expect_any":["missing","ready"],"cursor":cursor}),
+        )
+        .unwrap();
+    assert_eq!(out["matched_pattern"], "ready");
+    assert_eq!(out["writes_observed"], 0);
+    let out = rig
+        .call("mcp:a", "wait_for", json!({"idle_ms":50}))
+        .unwrap();
+    assert_eq!(out["outcome"], "idle");
+    assert_eq!(rig.device.writes.lock().len(), 1);
+}
+
+#[test]
+fn closing_one_blocked_driver_does_not_hold_other_ports() {
+    struct SlowClose {
+        entered: mpsc::Sender<()>,
+        gate: Mutex<mpsc::Receiver<()>>,
+    }
+    impl Device for SlowClose {
+        fn read(&self, _: &mut [u8]) -> io::Result<usize> {
+            thread::sleep(Duration::from_millis(1));
+            Ok(0)
+        }
+        fn write(&self, data: &[u8], _: Duration, _: &CancellationToken) -> io::Result<usize> {
+            Ok(data.len())
+        }
+        fn cancel(&self) {
+            self.entered.send(()).unwrap();
+            self.gate
+                .lock()
+                .recv_timeout(Duration::from_secs(4))
+                .unwrap();
+        }
+    }
+    let rig = Rig::new();
+    let (tx, rx) = mpsc::channel();
+    let (unlock, gate) = mpsc::channel();
+    RUNTIME
+        .block_on(
+            rig.hub
+                .open("COM2", &json!({}), &request("gui"), move |_, _| {
+                    Ok(Arc::new(SlowClose {
+                        entered: tx,
+                        gate: Mutex::new(gate),
+                    }))
+                }),
+        )
+        .unwrap();
+    thread::scope(|scope| {
+        let close = scope.spawn(|| {
+            RUNTIME.block_on(
+                rig.hub
+                    .call(&request("gui"), "close_port", &json!({"port":"COM2"})),
+            )
+        });
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            rig.call("cli:other", "send", json!({"text":"ok"})).unwrap()["written"],
+            2
+        );
+        assert_eq!(rig.state()["connected"], true);
+        unlock.send(()).unwrap();
+        assert_eq!(close.join().unwrap().unwrap()["closed"], "COM2");
+    });
+}
+
+#[test]
+fn write_deadline_is_bounded_at_all_supported_wire_rates() {
+    for len in [1, 64, 16384, 65536] {
+        for baud in [50, 9600, 115200, 1500000, 3000000, 4000000] {
+            let expected = ((len as u64 * 15000).div_ceil(baud as u64) + 3000).max(5000);
+            assert_eq!(port::wire_time(len, baud), Duration::from_millis(expected));
+        }
+    }
+}
+
+#[test]
+fn old_cursors_keep_their_actual_rx_timestamps_and_boot_patterns_debounce() {
+    let rig = Rig::new();
+    rig.feed(b"U-Bo");
+    wait(|| rig.state()["rx_bytes"] == 4);
+    let first = rig.call("mcp:test", "read_output", json!({})).unwrap();
+    thread::sleep(Duration::from_millis(20));
+    rig.feed(b"ot 2025\r\nBooting Linux\r\n");
+    wait(|| rig.state()["boot_id"] == 2);
+    let all = rig
+        .call("mcp:test", "read_output", json!({"include_spans":true}))
+        .unwrap();
+    assert_eq!(all["first_ts_ms"], first["first_ts_ms"]);
+    assert!(all["last_ts_ms"].as_i64().unwrap() > all["first_ts_ms"].as_i64().unwrap());
+    assert_eq!(all["spans"][0]["len"], 4);
+    assert_eq!(all["spans"][1]["offset"], 4);
+    let events = rig
+        .call("cli:test", "search_history", json!({"kinds":["boot"]}))
+        .unwrap();
+    assert_eq!(events["lines"].as_array().unwrap().len(), 2);
+    assert_eq!(events["lines"][1]["meta"]["reason"], "pattern_match");
+}
+
+#[test]
+fn driver_break_is_always_cleared_on_cancel_and_control_rolls_back() {
+    #[derive(Default)]
+    struct Lines {
+        state: Mutex<Vec<String>>,
+    }
+    impl Device for Lines {
+        fn read(&self, _: &mut [u8]) -> io::Result<usize> {
+            thread::sleep(Duration::from_millis(2));
+            Ok(0)
+        }
+        fn write(&self, _: &[u8], _: Duration, _: &CancellationToken) -> io::Result<usize> {
+            unreachable!()
+        }
+        fn set_break(&self, on: bool) -> io::Result<()> {
+            self.state.lock().push(format!("break {on}"));
+            Ok(())
+        }
+        fn control(&self, dtr: Option<bool>, rts: Option<bool>) -> io::Result<()> {
+            self.state.lock().push(format!("lines {dtr:?} {rts:?}"));
+            Ok(())
+        }
+    }
+    let rig = Rig::new();
+    let lines = Arc::new(Lines::default());
+    let driver = lines.clone();
+    RUNTIME
+        .block_on(
+            rig.hub
+                .open("COM2", &json!({}), &request("gui"), move |_, _| Ok(driver)),
+        )
+        .unwrap();
+    for (op, args, n) in [
+        ("send_break", json!({"port":"COM2","duration_ms":2000}), 1),
+        (
+            "control_lines",
+            json!({"port":"COM2","steps":[{"dtr":true,"hold_ms":2000}]}),
+            3,
+        ),
+    ] {
+        let req = request("gui");
+        thread::scope(|scope| {
+            let pending = scope.spawn(|| RUNTIME.block_on(rig.hub.call(&req, op, &args)));
+            wait(|| lines.state.lock().len() == n);
+            req.cancel.cancel();
+            assert_eq!(
+                pending.join().unwrap().unwrap_err().code,
+                OperationCancelled
+            );
+        });
+    }
+    assert_eq!(
+        *lines.state.lock(),
+        [
+            "break true",
+            "break false",
+            "lines Some(true) None",
+            "lines Some(false) Some(false)"
+        ]
+    );
+    assert_eq!(
+        rig.hub.get("COM2").unwrap().snapshot()["write_in_progress"],
+        false
+    );
+}
+
+#[test]
+fn delayed_waiter_drains_all_ready_pages_after_its_deadline() {
+    use std::{
+        future::Future,
+        task::{Context, Waker},
+    };
+    let rig = Rig::new();
+    let req = request("cli:deadline");
+    let args = json!({"port":NAME,"expect":"ready","timeout":0.1});
+    let mut pending = Box::pin(rig.hub.call(&req, "wait_for", &args));
+    {
+        let _guard = RUNTIME.enter();
+        assert!(pending
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+    }
+    let mut data = vec![b'x'; port::PAGE * 3];
+    data.extend_from_slice(b"ready");
+    rig.feed(&data);
+    wait(|| rig.state()["rx_bytes"] == data.len());
+    thread::sleep(Duration::from_millis(110));
+    let result = RUNTIME.block_on(pending).unwrap();
+    assert_eq!(result["outcome"], "matched");
+    assert_eq!(result["received_bytes"], data.len());
+    assert_eq!(result["cursor"], rig.state()["cursor_end"]);
+    assert!(rig.device.writes.lock().is_empty());
+}
+
+#[test]
+fn live_utf8_defers_incomplete_characters_without_losing_raw_bytes() {
+    let rig = Rig::new();
+    rig.feed(b"x\xe4\xb8");
+    wait(|| rig.state()["rx_bytes"] == 3);
+    let head = rig.call("gui", "read_output", json!({})).unwrap();
+    assert_eq!(head["text"], "x");
+    assert_eq!(head["has_more"], false);
+    let cursor = &head["cursor"];
+    let incomplete = rig
+        .call("gui", "read_output", json!({"cursor":cursor}))
+        .unwrap();
+    assert_eq!(incomplete["cursor"], *cursor);
+    assert_eq!(incomplete["has_more"], false);
+    let raw = rig
+        .call(
+            "gui",
+            "read_output",
+            json!({"cursor":cursor,"align_utf8":false}),
+        )
+        .unwrap();
+    assert_eq!(raw["base64"], STANDARD.encode(b"\xe4\xb8"));
+    thread::scope(|scope| {
+        let pending = scope.spawn(|| {
+            rig.call(
+                "gui",
+                "read_output",
+                json!({"cursor":cursor,"wait_seconds":1}),
+            )
+            .unwrap()
+        });
+        thread::sleep(Duration::from_millis(30));
+        rig.feed(b"\xad");
+        assert_eq!(pending.join().unwrap()["text"], "中");
+    });
 }

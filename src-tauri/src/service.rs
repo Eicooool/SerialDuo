@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::{self, Read},
+    io::{self, Read, Seek},
     net::Ipv4Addr,
     path::{Path, PathBuf},
     sync::{
@@ -46,8 +46,10 @@ fn unavailable(message: impl ToString) -> ErrorPayload {
 fn check_version(peer: &Value) -> Result<Option<String>> {
     let version = peer["version"].as_str().unwrap_or_default();
     if peer["protocol"] != PROTOCOL || version.is_empty() {
-        return Err(ProtocolIncompatible.error("Incompatible service protocol. Stop the v2 service with serialduo-cli stop --legacy before upgrading.",
-            json!({"service_protocol":peer["protocol"],"service_version":version,"client_protocol":PROTOCOL})));
+        return Err(ProtocolIncompatible.error(
+            "Incompatible service protocol. Stop the v2 service with serialduo-cli stop --legacy before upgrading.",
+            json!({"service_protocol":peer["protocol"],"service_version":version,"client_protocol":PROTOCOL}),
+        ));
     }
     Ok((version != VERSION)
         .then(|| format!("Client {VERSION} and service {version} use the same protocol.")))
@@ -123,7 +125,7 @@ impl Server {
             return Err(AuthFailed.error("Invalid service credentials", json!({})));
         }
         if check_version(hello).is_err() {
-            return Err(ProtocolIncompatible.error("Incompatible client protocol",json!({"service_protocol":PROTOCOL,"service_version":VERSION,"client_protocol":hello["protocol"]})));
+            return Err(ProtocolIncompatible.error("Incompatible client protocol", json!({"service_protocol":PROTOCOL,"service_version":VERSION,"client_protocol":hello["protocol"]})));
         }
         let role = hello["role"].as_str().ok_or("Missing role")?;
         let mode = hello["mode"]
@@ -137,6 +139,7 @@ impl Server {
                 .is_none_or(|s| s.is_empty() || s.len() > 256)
             || !client["version"].is_null() && !client["version"].is_string()
             || !client["pid"].is_null() && !client["pid"].is_u64()
+            || !client["label"].is_null() && !client["label"].is_string()
         {
             return Err("Invalid client_info".into());
         }
@@ -165,16 +168,18 @@ impl Server {
         let mut reader = BufReader::new(read);
         let mut buf = Vec::new();
         let permit = self.clients.clone().try_acquire_owned();
-        let hello = timeout(HANDSHAKE, receive(&mut reader, &mut buf))
-            .await
-            .map_err(|_| ErrorPayload::invalid("hello", "handshake timeout"))
-            .and_then(|v| v)
-            .and_then(|v| {
-                if permit.is_err() {
-                    return Err(TooManyClients.error("Client limit reached", json!({"limit":128})));
-                }
-                self.hello(&v)
-            });
+        let hello = tokio::select! {
+            result = timeout(HANDSHAKE, receive(&mut reader, &mut buf)) => result,
+            _ = self.shutdown.cancelled() => return send(&mut write, &json!({"error":unavailable("Service is stopping")})).await,
+        }
+        .map_err(|_| ErrorPayload::invalid("hello", "handshake timeout"))
+        .and_then(|v| v)
+        .and_then(|v| {
+            if permit.is_err() {
+                return Err(TooManyClients.error("Client limit reached", json!({"limit":128})));
+            }
+            self.hello(&v)
+        });
         let (owner, mode, info) = match hello {
             Ok(conn) => conn,
             Err(e) => {
@@ -188,15 +193,18 @@ impl Server {
         if mode == "rpc" {
             self.hub.connect(&owner, info);
         }
-        let result = async {
+        let run = async {
             send(&mut write, &welcome).await?;
             if mode == "rpc" {
                 self.rpc(&owner, reader, write).await
             } else {
                 self.stream(&owner, reader, write).await
             }
-        }
-        .await;
+        };
+        let result = tokio::select! {
+            outcome = run => outcome,
+            _ = self.shutdown.cancelled() => Ok(()),
+        };
         if mode == "rpc" {
             self.hub.disconnect(&owner);
         } else {
@@ -214,12 +222,12 @@ impl Server {
         mut writer: OwnedWriteHalf,
     ) -> Result<()> {
         let mut tasks = JoinSet::new();
-        let mut pending = HashMap::<u64, CancellationToken>::new();
+        let mut pending = HashMap::<u64, Request>::new();
         let mut buf = Vec::new();
         let session = self.shutdown.child_token();
-        let result=async{
-            loop{
-                tokio::select!{
+        let result = async {
+            loop {
+                tokio::select! {
                     _=session.cancelled()=>break,
                     Some(done)=tasks.join_next(),if !tasks.is_empty()=>{
                         let (id,result)=done.map_err(unavailable)?;
@@ -241,18 +249,23 @@ impl Server {
                         }else if op=="cancel"{
                             if let Some(target)=args["target_req_id"].as_u64(){
                                 let token=pending.get(&target);
-                                if let Some(t)=token{t.cancel();}
+                                if let Some(t)=token{t.cancel.cancel();}
                                 Ok(json!({"cancelled":token.is_some()}))
                             }else{Err("Missing target_req_id".into())}
+                        }else if op=="progress"{
+                            let received=args["target_req_id"].as_u64().and_then(|id|pending.get(&id)).map(|r|r.received.load(std::sync::atomic::Ordering::Relaxed));
+                            Ok(json!({"received_bytes":received}))
                         }else if op=="stop"{
-                            if owner.starts_with("mcp:"){Err(PermissionDenied.error("Cannot stop from MCP",json!({"op":"stop","port":"","policy":"shared"})))}
+                            if args.get("force").is_some_and(|v| !v.is_boolean()) {
+                                Err(ErrorPayload::invalid("force", "expected boolean"))
+                            }else if owner.starts_with("mcp:"){Err(PermissionDenied.error("Cannot stop from MCP",json!({"op":"stop","port":"","policy":"shared"})))}
                             else{self.hub.stop(args["force"]==true).map(|_|{stop=true;json!({"stopped":true})})}
                         }else if pending.len()>=128{
                             Err(TooManyClients.error("Too many active requests",json!({"limit":128})))
                         }else{
                             let server=self.clone();
-                            let req=Request{owner:owner.into(),id,cancel:session.child_token()};
-                            pending.insert(id,req.cancel.clone());
+                            let req=Request{owner:owner.into(),id,cancel:session.child_token(),received:Default::default()};
+                            pending.insert(id,req.clone());
                             tasks.spawn(async move{
                                 let mut result=server.hub.call(&req,&op,&args).await;
                                 if op=="list_ports"{
@@ -269,7 +282,8 @@ impl Server {
                 }
             }
             Ok(())
-        }.await;
+        }
+        .await;
         session.cancel();
         while tasks.join_next().await.is_some() {}
         result
@@ -346,10 +360,11 @@ pub async fn serve(idle_timeout: Option<u64>, background: bool) -> Result<()> {
     };
     let _lock = try_lock(&runtime.join("service.lock"))?
         .ok_or_else(|| unavailable("Service is already running"))?;
-    config::migrate(&config::home()?, &root, false)?;
+    // Background startup already migrated from the launching executable's directory.
+    if !background {
+        config::migrate(&config::home()?, &root, false)?;
+    }
     let cfg = config::load(&root)?;
-    let idle =
-        idle_timeout.unwrap_or_else(|| cfg.settings["idle_shutdown_seconds"].as_u64().unwrap());
     fs::create_dir_all(cfg.logs(&root).root)?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let mut secret = [0u8; 32];
@@ -377,6 +392,8 @@ pub async fn serve(idle_timeout: Option<u64>, background: bool) -> Result<()> {
             _=server.shutdown.cancelled()=>break,
             Ok(())=&mut interrupt=>break,
             _=tick.tick()=>{
+                server.hub.tick();
+                let idle = idle_timeout.unwrap_or_else(||server.hub.idle_shutdown_seconds());
                 if !server.gui.lock().is_empty() || !server.hub.idle(){*server.activity.lock()=Instant::now();}
                 else if idle>0 && server.activity.lock().elapsed()>=Duration::from_secs(idle){break;}
             }
@@ -400,11 +417,7 @@ pub async fn serve(idle_timeout: Option<u64>, background: bool) -> Result<()> {
     Ok(())
 }
 
-fn service_image(runtime: &Path) -> Result<PathBuf> {
-    let exe = std::env::current_exe()?;
-    let sibling = exe.with_file_name("serialduo-mcp.exe");
-    let path = if sibling.is_file() { sibling } else { exe };
-    let mut source = fs::File::open(&path)?;
+fn image_digest(source: &mut fs::File) -> io::Result<[u8; 32]> {
     let mut sha = Sha256::new();
     let mut buf = vec![0u8; 65536];
     loop {
@@ -414,26 +427,46 @@ fn service_image(runtime: &Path) -> Result<PathBuf> {
         }
         sha.update(&buf[..n]);
     }
-    let hash = sha.finalize();
-    let hash = hash[..4]
+    Ok(sha.finalize().into())
+}
+fn service_image(runtime: &Path) -> Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    let sibling = exe.with_file_name("serialduo-mcp.exe");
+    let path = if sibling.is_file() { sibling } else { exe };
+    let mut source = crate::hub::open_file(&path)?;
+    let digest = image_digest(&mut source)?;
+    let hash = digest[..4]
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
     let dir = runtime.join("bin");
     fs::create_dir_all(&dir)?;
+    if crate::hub::reparse(&fs::symlink_metadata(&dir)?) {
+        return Err(unavailable("Unsafe service cache directory"));
+    }
     let target = dir.join(format!("service-{VERSION}-{hash}.exe"));
     if target.try_exists()? {
-        if target.metadata()?.len() != source.metadata()?.len() {
-            return Err(unavailable("Invalid cached service image length"));
+        let mut cached = crate::hub::open_file(&target).map_err(unavailable)?;
+        if cached.metadata()?.len() != source.metadata()?.len()
+            || image_digest(&mut cached)? != digest
+        {
+            return Err(unavailable("Invalid cached service image digest"));
         }
     } else {
-        let tmp = tempfile::NamedTempFile::new_in(&dir)?;
-        fs::copy(path, tmp.path())?;
+        let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+        source.rewind()?;
+        io::copy(&mut source, &mut tmp)?;
+        #[cfg(unix)]
+        tmp.as_file()
+            .set_permissions(source.metadata()?.permissions())?;
         tmp.persist_noclobber(&target).map_err(|e| e.error)?;
     }
     Ok(target)
 }
 fn clean_images(dir: &Path) {
+    if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && !crate::hub::reparse(&m)) {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -595,11 +628,12 @@ async fn discover(role: &str, start: bool) -> Result<Option<Value>> {
             fs::remove_file(&path)?;
         }
         let directory = runtime.clone();
-        let image = blocking(move || {
-            config::migrate(&config::home()?, &root, false)?;
-            service_image(&directory)
-        })
-        .await?;
+        let (config, image) = tokio::join!(
+            blocking(move || Ok(config::migrate(&config::home()?, &root, false)?)),
+            blocking(move || service_image(&directory)),
+        );
+        config?;
+        let image = image?;
         drop(lock);
         launch(&image, &runtime, role).map_err(unavailable)?;
         let started = Instant::now();
@@ -612,12 +646,90 @@ async fn discover(role: &str, start: bool) -> Result<Option<Value>> {
                 )));
             }
             sleep(Duration::from_millis(backoff)).await;
-            backoff = (backoff * 2).min(100);
+            let cap = if started.elapsed() < Duration::from_millis(300) {
+                8
+            } else {
+                100
+            };
+            backoff = (backoff * 2).min(cap);
         }
     }
     let endpoint: Value =
         serde_json::from_slice(&fs::read(path).map_err(unavailable)?).map_err(unavailable)?;
     Ok(Some(endpoint))
+}
+
+// The upgrade path speaks only the v1 inventory and graceful-stop subset.
+pub async fn legacy(stop: bool) -> Result<Value> {
+    let Some(endpoint) = discover("cli", false).await? else {
+        return Ok(json!({"running":false,"open":[],"stopped":stop}));
+    };
+    if endpoint["protocol"] != 1
+        || !endpoint["version"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("2."))
+    {
+        return Err(ProtocolIncompatible.error("Expected a SerialDuo 2.x service", json!({"service_protocol":endpoint["protocol"],"service_version":endpoint["version"],"client_protocol":1})));
+    }
+    let port = endpoint["port"]
+        .as_u64()
+        .filter(|n| (1..=65535).contains(n))
+        .ok_or_else(|| unavailable("Invalid legacy service port"))?;
+    if !endpoint["instance_id"].is_string() || !endpoint["secret"].is_string() {
+        return Err(unavailable("Invalid legacy endpoint"));
+    }
+    let runtime = config::user_home()?.join("runtime");
+    let dir = runtime.clone();
+    let _lock = blocking(move || startup_lock(&dir)).await?;
+    let mut data = timeout(Duration::from_secs(10), async {
+        let socket = TcpStream::connect((Ipv4Addr::LOCALHOST, port as u16))
+            .await
+            .map_err(unavailable)?;
+        let (read, mut write) = socket.into_split();
+        let mut reader = BufReader::new(read);
+        send(
+            &mut write,
+            &json!({"role":"cli","protocol":1,"version":VERSION,"secret":endpoint["secret"]}),
+        )
+        .await?;
+        let reply = receive(&mut reader, &mut Vec::new()).await?;
+        if reply["instance_id"] != endpoint["instance_id"]
+            || reply["protocol"] != 1
+            || !reply["owner"].is_string()
+        {
+            return Err(AuthFailed.error("Legacy service identity mismatch", json!({})));
+        }
+        send(&mut write, &json!({"op":"list_ports","args":{}})).await?;
+        let mut status = receive(&mut reader, &mut Vec::new()).await?["ok"].take();
+        let ports = status["open"]
+            .as_array()
+            .ok_or_else(|| unavailable("Invalid legacy inventory"))?;
+        if stop {
+            let names = ports.iter().map(|p| p["port"].clone()).collect::<Vec<_>>();
+            let busy = || {
+                PortBusy.error(
+                    "Close active legacy ports first",
+                    json!({"port":names.first(),"blockers":names}),
+                )
+            };
+            if !ports.is_empty() {
+                return Err(busy());
+            }
+            send(&mut write, &json!({"op":"stop","args":{"force":false}})).await?;
+            if receive(&mut reader, &mut Vec::new()).await?["ok"]["stopped"] != true {
+                return Err(busy());
+            }
+        }
+        status["running"] = json!(!stop);
+        Ok(status)
+    })
+    .await
+    .map_err(unavailable)??;
+    if stop {
+        wait_stopped(&runtime).await?;
+        data["stopped"] = json!(true);
+    }
+    Ok(data)
 }
 
 async fn handshake(
@@ -638,17 +750,23 @@ async fn handshake(
     if let Some(info) = info.as_object() {
         client_info.as_object_mut().unwrap().extend(info.clone());
     }
-    timeout(HANDSHAKE,async{
-        let socket=TcpStream::connect((Ipv4Addr::LOCALHOST,port as u16)).await.map_err(unavailable)?;
+    timeout(HANDSHAKE, async {
+        let socket = TcpStream::connect((Ipv4Addr::LOCALHOST, port as u16)).await.map_err(unavailable)?;
         socket.set_nodelay(true)?;
-        let (read,mut write)=socket.into_split();
-        let mut reader=BufReader::new(read);
-        send(&mut write,&json!({"role":role,"mode":mode,"protocol":PROTOCOL,"version":VERSION,"secret":endpoint["secret"],"client_info":client_info})).await?;
-        let value=receive(&mut reader,&mut Vec::new()).await?;
-        if let Some(error)=value.get("error"){return Err(serde_json::from_value(error.clone())?);}
-        if value["instance_id"]!=endpoint["instance_id"] || !value["owner"].is_string(){return Err(AuthFailed.error("Service identity mismatch",json!({})));}
-        Ok((reader,write,check_version(&value)?))
-    }).await.map_err(unavailable)?
+        let (read, mut write) = socket.into_split();
+        let mut reader = BufReader::new(read);
+        send(&mut write, &json!({"role":role,"mode":mode,"protocol":PROTOCOL,"version":VERSION,"secret":endpoint["secret"],"client_info":client_info})).await?;
+        let value = receive(&mut reader, &mut Vec::new()).await?;
+        if let Some(error) = value.get("error") {
+            return Err(serde_json::from_value(error.clone())?);
+        }
+        if value["instance_id"] != endpoint["instance_id"] || !value["owner"].is_string() {
+            return Err(AuthFailed.error("Service identity mismatch", json!({})));
+        }
+        Ok((reader, write, check_version(&value)?))
+    })
+    .await
+    .map_err(unavailable)?
 }
 pub fn client_info(role: &str) -> Value {
     json!({"name":match role{"gui"=>"SerialDuo Desktop","mcp"=>"MCP",_=>"SerialDuo CLI"},"version":VERSION,"pid":std::process::id(),"label":null})

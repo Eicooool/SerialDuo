@@ -1,3 +1,4 @@
+mod resources;
 mod tools;
 use crate::{
     hub::{schema, ErrorPayload, Result},
@@ -7,7 +8,7 @@ use crate::{
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
-    io::{AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     sync::{mpsc, Mutex},
     task::JoinSet,
 };
@@ -90,8 +91,10 @@ impl Call {
                     return op.await;
                 }
                 _=timer.tick(),if !progress.is_null() && matches!(name,"execute"|"wait_for")=>{
+                    let received=client.call("progress",json!({"target_req_id":id})).await?;
+                    if received["received_bytes"].is_null(){continue;}
                     let _=self.out.send(json!({"jsonrpc":"2.0","method":"notifications/progress",
-                        "params":{"progressToken":progress,"progress":0,"message":"Waiting for serial output"}})).await;
+                        "params":{"progressToken":progress,"progress":received["received_bytes"],"message":"Waiting for serial output"}})).await;
                 }
             }
         }
@@ -109,7 +112,17 @@ impl Call {
         if let Err(e) = schema::validate(&tool["inputSchema"], &args, "arguments") {
             return error(&self.id, -32602, &e.message);
         }
-        let value = self.invoke(name, args).await;
+        let mut value = self.invoke(name, args).await;
+        if let Err(e) = &value {
+            if e.code == service::ErrorCode::InvalidParams {
+                return error(&self.id, -32602, &e.message);
+            }
+        }
+        if name == "open_port" {
+            if let Ok(Value::Object(out)) = &mut value {
+                out.retain(|key, _| tool["outputSchema"]["properties"].get(key).is_some());
+            }
+        }
         if let Ok(data) = &value {
             if let Err(e) = schema::validate(&tool["outputSchema"], data, "structuredContent") {
                 return error(&self.id, -32603, &e.message);
@@ -122,8 +135,29 @@ impl Call {
 async fn stdin_reader(tx: mpsc::Sender<std::result::Result<Value, ()>>) -> Result<()> {
     let mut reader = BufReader::new(tokio::io::stdin());
     let mut buf = Vec::new();
-    while service::line(&mut reader, &mut buf).await? {
-        let frame = serde_json::from_slice(&buf).map_err(|_| ());
+    loop {
+        let frame = match service::line(&mut reader, &mut buf).await {
+            Ok(false) => break,
+            Ok(true) => serde_json::from_slice(&buf).map_err(|_| ()),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                if buf.len() == service::MAX_FRAME {
+                    loop {
+                        let chunk = reader.fill_buf().await?;
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        let end = chunk.iter().position(|&c| c == b'\n');
+                        let consumed = end.map_or(chunk.len(), |n| n + 1);
+                        reader.consume(consumed);
+                        if end.is_some() {
+                            break;
+                        }
+                    }
+                }
+                Err(())
+            }
+            Err(e) => return Err(e.into()),
+        };
         buf.clear();
         if tx.send(frame).await.is_err() {
             break;
@@ -189,14 +223,19 @@ async fn dispatcher(
                                         "serverInfo":{"name":"SerialDuo","version":VERSION},"instructions":INSTRUCTIONS}))
                                 }
                                 "tools/list"=>response(id,json!({"tools":*TOOLS})),
-                                "tools/call"=>{
+                                "resources/list"=>response(id,resources::list(false)),
+                                "resources/templates/list"=>response(id,resources::list(true)),
+                                "logging/setLevel" if matches!(params["level"].as_str(),Some("debug"|"info"|"notice"|"warning"|"error"|"critical"|"alert"|"emergency"))=>response(id,json!({})),
+                                "logging/setLevel"=>error(id,-32602,"Invalid logging level"),
+                                "tools/call"|"resources/read"=>{
                                     let key=id.to_string();
                                     if in_flight.contains_key(&key) || in_flight.len()>=128{error(id,-32600,"Duplicate request ID or too many requests")}
                                     else{
                                         let cancel=CancellationToken::new();
                                         in_flight.insert(key.clone(),cancel.clone());
                                         let call=Call{id:id.clone(),params:params.clone(),info:info.clone(),cancel,connection:connection.clone(),out:out.clone()};
-                                        tasks.spawn(async move{(key,call.dispatch().await)});
+                                        let resource=method=="resources/read";
+                                        tasks.spawn(async move{(key,if resource{call.resource().await}else{call.dispatch().await})});
                                         continue;
                                     }
                                 }

@@ -471,8 +471,9 @@ pub fn migrate(exe: &Path, root: &Path, dry: bool) -> Result<Value> {
         &old["commands"]["presets"],
         reconnect,
     )?;
-    cfg.validate()?;
-    if !dry {
+    if dry {
+        cfg.validate()?;
+    } else {
         cfg.save(&dir)?;
         write_file(&dir.join("schema_version"), b"3").map_err(err)?;
     }
@@ -663,4 +664,148 @@ mod tests {
             assert!(bad.validate().is_err());
         }
     }
+}
+
+pub fn resolve_profile<'a>(profiles: &'a [Value], port: &str, hwid: &str) -> Option<&'a Value> {
+    let exact = profiles.iter().filter(|p| p["match"]["hwid_exact"] == hwid);
+    if hwid
+        .split_whitespace()
+        .any(|v| v.strip_prefix("SER=").is_some_and(|s| !s.is_empty()))
+    {
+        if let Some(p) = preferred(exact, port) {
+            return Some(p);
+        }
+    }
+    if let Some(id) = hwid
+        .split_whitespace()
+        .find_map(|s| s.strip_prefix("VID:PID="))
+    {
+        if let Some(p) = preferred(
+            profiles.iter().filter(|p| p["match"]["vid_pid"] == id),
+            port,
+        ) {
+            return Some(p);
+        }
+    }
+    profiles.iter().find(|p| {
+        p["match"]["port_fallback"] == port
+            && p["match"]["hwid_exact"].is_null()
+            && p["match"]["vid_pid"].is_null()
+    })
+}
+fn preferred<'a>(matches: impl Iterator<Item = &'a Value>, port: &str) -> Option<&'a Value> {
+    let matches = matches.collect::<Vec<_>>();
+    if matches.len() == 1 {
+        return Some(matches[0]);
+    }
+    matches
+        .iter()
+        .copied()
+        .find(|p| p["last_seen_port"] == port)
+        .or_else(|| {
+            matches
+                .into_iter()
+                .find(|p| p["match"]["port_fallback"] == port)
+        })
+}
+pub fn find_profile<'a>(profiles: &'a [Value], key: &str) -> crate::hub::Result<&'a Value> {
+    let mut matches = profiles
+        .iter()
+        .filter(|p| p["alias"] == key || p["id"] == key);
+    let profile = matches
+        .next()
+        .ok_or_else(|| crate::hub::ErrorPayload::invalid("profile", "unknown alias or ID"))?;
+    if matches.next().is_some() {
+        return Err(crate::hub::ErrorPayload::invalid(
+            "profile",
+            "ambiguous alias or ID",
+        ));
+    }
+    Ok(profile)
+}
+pub fn with_profiles(mut devices: Vec<Value>, profiles: &[Value]) -> Vec<Value> {
+    for v in &mut devices {
+        let p = resolve_profile(
+            profiles,
+            v["port"].as_str().unwrap(),
+            v["hwid"].as_str().unwrap(),
+        );
+        v["profile"]=json!(p.map(|p|json!({"id":p["id"],"alias":p["alias"],"notes":p["notes"],"baudrate":p["serial"]["baudrate"]})));
+    }
+    devices
+}
+fn edit(root: &Path, f: impl FnOnce(&mut Shared) -> Result<()>) -> Result<Shared> {
+    let dir = root.join("config");
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("migration.lock"))
+        .map_err(err)?;
+    lock.lock().map_err(err)?;
+    let mut cfg = load(root)?;
+    f(&mut cfg)?;
+    cfg.save(&dir)?;
+    Ok(cfg)
+}
+pub fn remember_port(root: &Path, id: &str, port: &str) -> Result<()> {
+    edit(root, |cfg| {
+        if let Some(profile) = cfg.profiles["profiles"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|p| p["id"] == id)
+        {
+            profile["last_seen_port"] = json!(port);
+        }
+        Ok(())
+    })
+    .map(|_| ())
+}
+impl Shared {
+    pub fn bundle(&self) -> Value {
+        json!({"settings":self.settings,"logging":self.logging,"commands":self.commands["commands"],"profiles":self.profiles["profiles"]})
+    }
+}
+pub fn save_section(root: &Path, key: &str, value: Value) -> Result<Shared> {
+    edit(root, |cfg| {
+        match key {
+            "settings" => cfg.settings = value,
+            "logging" => cfg.logging = value,
+            "profiles" => cfg.profiles["profiles"] = value,
+            "commands" => cfg.commands["commands"] = value,
+            _ => return Err("Unknown configuration section".into()),
+        }
+        Ok(())
+    })
+}
+#[test]
+fn hardware_priority_and_ambiguous_names() {
+    let hwid = "USB VID:PID=1234:5678 SER=42";
+    let generic = "USB VID:PID=1234:5678";
+    let profiles = [
+        json!({"id":"fallback","match":{"port_fallback":"COM4"}}),
+        json!({"id":"no_serial","alias":"board","match":{"vid_pid":"1234:5678","hwid_exact":generic},"last_seen_port":"COM3"}),
+        json!({"id":"same_type","alias":"board","match":{"vid_pid":"1234:5678","port_fallback":"COM4"}}),
+        json!({"id":"exact","match":{"hwid_exact":hwid}}),
+    ];
+    assert_eq!(
+        resolve_profile(&profiles, "COM4", hwid).unwrap()["id"],
+        "exact"
+    );
+    assert_eq!(
+        resolve_profile(&profiles, "COM4", generic).unwrap()["id"],
+        "same_type"
+    );
+    assert_eq!(
+        resolve_profile(&profiles, "COM3", generic).unwrap()["id"],
+        "no_serial"
+    );
+    assert_eq!(
+        resolve_profile(&profiles, "COM4", "Serial:COM4").unwrap()["id"],
+        "fallback"
+    );
+    assert!(resolve_profile(&profiles, "COM9", generic).is_none());
+    assert!(find_profile(&profiles, "board").is_err());
 }
