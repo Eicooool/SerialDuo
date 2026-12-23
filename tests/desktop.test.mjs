@@ -14,6 +14,8 @@ function buildDesktop() {
   if (desktopBinary) return desktopBinary;
   const config = JSON.parse(readFileSync('src-tauri/tauri.conf.json'));
   const win = config.app.windows[0];
+  // WebView2 150+ ignores browser arguments from the environment on elevated Windows runners.
+  win.additionalBrowserArgs='--remote-debugging-port=0 --remote-debugging-address=127.0.0.1 --disable-backgrounding-occluded-windows';
   const previous = process.env.TAURI_CONFIG;
   try {
     process.env.TAURI_CONFIG = JSON.stringify({
@@ -38,7 +40,6 @@ async function desktop(t,box,app) {
   const exe=join(box.app,'SerialDuo.exe');
   copyFileSync(app,exe);
   const profile=join(box.home,'runtime/webview');
-  box.env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--remote-debugging-port=0 --remote-debugging-address=127.0.0.1 --disable-backgrounding-occluded-windows';
   const gui=box.child(exe,[]);
   let logs='';
   gui.stderr.on('data',b=>{logs+=b;});

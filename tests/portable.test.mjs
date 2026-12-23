@@ -47,6 +47,7 @@ test('distribution archives contain only public files and the tested binaries',(
       assert(app.includes(asset),'Missing or stale frontend asset: '+asset);
     }
     assert(!app.includes('com.serialduo.integration'));
+    assert(!app.includes('--remote-debugging-port='));
     for (const exe of [desktop,cli,headless]) assert(!readFileSync(exe).includes('Memory loopback'),exe);
     const zip=join(dirname(dirname(desktop)), 'SerialDuo-'+version+'-windows-x64.zip');
     archives.push([zip,{'SerialDuo.exe':desktop,'serialduo-cli.exe':cli,'serialduo-mcp.exe':headless,'LICENSE':'LICENSE','README.md':null}]);
