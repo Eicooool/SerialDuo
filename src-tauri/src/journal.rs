@@ -25,6 +25,10 @@ use std::{
 };
 use tokio::sync::oneshot;
 
+// On Windows, opening a segment while it is being unlinked can fail with access denied.
+#[cfg(windows)]
+static SEGMENT_SNAPSHOT: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventKind {
@@ -200,6 +204,8 @@ impl Ring {
         }
         for _ in 0..self.pending_deletes.len() {
             let n = self.pending_deletes.pop_front().unwrap();
+            #[cfg(windows)]
+            let _guard = SEGMENT_SNAPSHOT.write();
             match fs::remove_file(segment(&self.dir, n)) {
                 Ok(()) => (),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => (),

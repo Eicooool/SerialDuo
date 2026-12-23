@@ -100,6 +100,8 @@ fn files(root: &Path, port: &str) -> Result<Vec<Segment>> {
         (0, dir.join("events.jsonl")),
     ];
     let folder = dir.join("segments");
+    #[cfg(windows)]
+    let _guard = SEGMENT_SNAPSHOT.read();
     for (seq, _) in segments(&folder)? {
         paths.push((seq as i64, segment(&folder, seq)));
     }
@@ -111,7 +113,6 @@ fn files(root: &Path, port: &str) -> Result<Vec<Segment>> {
                 files.push(Segment { id, file, len });
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 303)) && !path.exists() => continue,
             Err(e) => return Err(e.into()),
         }
     }

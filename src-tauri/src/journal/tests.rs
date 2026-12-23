@@ -101,6 +101,7 @@ fn rotation_with_concurrent_search_and_export_100_rounds() {
         assert_eq!(j.status().0, 0, "{:?}", j.status().1);
     };
     write_segment();
+    let first = open_shared(&segment(&root.join("COM1/segments"), 1), false).unwrap();
     let cursor = search(&root, &json!({"port":"COM1","limit":1})).unwrap()["before"].clone();
     let running = AtomicBool::new(true);
     thread::scope(|scope| {
@@ -132,6 +133,9 @@ fn rotation_with_concurrent_search_and_export_100_rounds() {
     });
     drop(j);
     assert!(size(&root) <= logs.capacity);
+    let mut row = Vec::new();
+    io::BufRead::read_until(&mut io::BufReader::new(first), b'\n', &mut row).unwrap();
+    assert_eq!(serde_json::from_slice::<JournalEvent>(&row).unwrap().seq, 1);
     assert_eq!(
         search(&root, &json!({"port":"COM1","before":cursor}))
             .unwrap_err()
