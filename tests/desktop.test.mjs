@@ -46,8 +46,14 @@ async function desktop(t,box,app) {
   const devPort=join(profile,'EBWebView','DevToolsActivePort');
   const target=await until(async()=>{
     if (gui.exitCode!==null) throw new Error('Desktop exited '+gui.exitCode+' '+logs);
-    if(!existsSync(devPort))return;
-    const n=Number(readFileSync(devPort,'utf8').split('\n')[0]);
+    let n;
+    try {
+      n=Number(readFileSync(devPort,'utf8').split('\n')[0]);
+    } catch (e) {
+      // WebView2 can still hold the file exclusively just after creating it.
+      if(e.code==='ENOENT' || e.code==='EBUSY')return;
+      throw e;
+    }
     if(!n)return;
     const res=await fetch('http://127.0.0.1:'+n+'/json/list');
     return (await res.json()).find(p=>p.type==='page' && p.url.startsWith('http://tauri.localhost/'));
