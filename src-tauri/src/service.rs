@@ -47,7 +47,7 @@ fn check_version(peer: &Value) -> Result<Option<String>> {
     let version = peer["version"].as_str().unwrap_or_default();
     if peer["protocol"] != PROTOCOL || version.is_empty() {
         return Err(ProtocolIncompatible.error(
-            "Incompatible service protocol. Stop the v2 service with serialduo-cli stop --legacy before upgrading.",
+            "Incompatible service protocol. Stop the legacy IPC v1 service with serialduo-cli stop --legacy before upgrading.",
             json!({"service_protocol":peer["protocol"],"service_version":version,"client_protocol":PROTOCOL}),
         ));
     }
@@ -313,7 +313,11 @@ impl Server {
                     if v["op"]=="pong"{pong=Instant::now();continue;}
                     let id=v["req_id"].as_u64().unwrap_or(0);
                     let result=if v["op"]=="subscribe" {
-                        events.subscribe(owner,v["args"].clone(),stop.clone()).map(|rx|{frames=Some(rx);json!({"subscribed":true})})
+                        if frames.is_some() {
+                            events.update_filter(owner, v["args"].clone())
+                        } else {
+                            events.subscribe(owner,v["args"].clone(),stop.clone()).map(|rx|frames=Some(rx))
+                        }.map(|_|json!({"subscribed":true}))
                     }else{Err("Expected subscribe or pong".into())};
                     send(&mut writer,&reply(id,result)).await?;
                 }
@@ -383,6 +387,8 @@ pub async fn serve(idle_timeout: Option<u64>, background: bool) -> Result<()> {
         activity: Mutex::new(Instant::now()),
     });
     let mut clients = JoinSet::new();
+    let devices = server.clone();
+    clients.spawn(async move { devices.hub.watch_devices(devices.shutdown.clone()).await });
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tokio::task::spawn_blocking(move || clean_images(&runtime.join("bin")));
     let interrupt = tokio::signal::ctrl_c();
@@ -669,7 +675,7 @@ pub async fn legacy(stop: bool) -> Result<Value> {
             .as_str()
             .is_some_and(|s| s.starts_with("2."))
     {
-        return Err(ProtocolIncompatible.error("Expected a SerialDuo 2.x service", json!({"service_protocol":endpoint["protocol"],"service_version":endpoint["version"],"client_protocol":1})));
+        return Err(ProtocolIncompatible.error("Expected a legacy SerialDuo service using IPC v1", json!({"service_protocol":endpoint["protocol"],"service_version":endpoint["version"],"client_protocol":1})));
     }
     let port = endpoint["port"]
         .as_u64()
@@ -833,6 +839,10 @@ impl RpcClient {
     pub fn is_closed(&self) -> bool {
         self.closed.is_cancelled()
     }
+    #[cfg(feature = "desktop")]
+    pub(crate) async fn disconnected(&self) {
+        self.closed.cancelled().await;
+    }
     pub fn next_id(&self) -> u64 {
         self.next.fetch_add(1, Ordering::Relaxed)
     }
@@ -844,7 +854,9 @@ impl RpcClient {
             return Err(unavailable("Service disconnected"));
         }
         let seconds = match op {
-            "execute" | "send" | "send_bytes" => 20_100,
+            "execute" => 20_100,
+            // Pacing can add up to 2100 ms per byte on a 64 KiB write.
+            "send" | "send_bytes" => 20_100 + 65_536 * 21 / 10,
             "read_output" => args["wait_seconds"].as_f64().unwrap_or(0.).clamp(0., 30.) as u64 + 40,
             "wait_for" => args["timeout"].as_f64().unwrap_or(15.).clamp(0., 120.) as u64 + 10,
             "export_log" | "search_history" => 600,
@@ -911,7 +923,8 @@ pub struct StreamClient {
 }
 impl StreamClient {
     pub async fn connect_stream(role: &str, client_info: Value) -> Result<Self> {
-        let endpoint = discover(role, true)
+        // Passive GUI and MCP subscriptions must not launch a stopped daemon.
+        let endpoint = discover(role, role == "cli")
             .await?
             .ok_or_else(|| unavailable("Service not running"))?;
         let (reader, writer, _) = handshake(role, "stream", client_info, &endpoint).await?;
@@ -953,49 +966,5 @@ impl StreamClient {
             return Some(f);
         }
         serde_json::from_value(self.read().await.ok()?).ok()
-    }
-}
-
-#[cfg(feature = "desktop")]
-pub struct Client {
-    role: &'static str,
-    runtime: tokio::runtime::Runtime,
-    socket: Option<RpcClient>,
-}
-#[cfg(feature = "desktop")]
-impl Client {
-    pub fn new(role: &'static str) -> Self {
-        Self {
-            role,
-            runtime: crate::runtime().expect("desktop IPC runtime"),
-            socket: None,
-        }
-    }
-    pub fn start(&mut self) -> crate::Result<()> {
-        if self.socket.as_ref().is_none_or(RpcClient::is_closed) {
-            self.socket = Some(
-                self.runtime
-                    .block_on(RpcClient::connect_or_start(
-                        self.role,
-                        client_info(self.role),
-                    ))
-                    .map_err(crate::err)?,
-            );
-        }
-        Ok(())
-    }
-    pub fn stop(&mut self, force: bool) -> crate::Result<()> {
-        if let Some(client) = self.socket.take() {
-            self.runtime
-                .block_on(client.stop(force))
-                .map_err(crate::err)?;
-        }
-        Ok(())
-    }
-    pub fn call(&mut self, op: &str, args: Value) -> crate::Result<Value> {
-        self.start()?;
-        self.runtime
-            .block_on(self.socket.as_ref().unwrap().call(op, args))
-            .map_err(crate::err)
     }
 }

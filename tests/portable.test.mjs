@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { build, mcp, sandbox, until, version } from './support.mjs';
+import { build, legacySandbox, mcp, oldArchive, sandbox, until, version } from './support.mjs';
 
 const folder=resolve('build',version);
 const cli=join(folder,'serialduo-cli.exe');
@@ -36,10 +36,22 @@ test('distribution archives contain only public files and the tested binaries',(
     } finally { $sha.Dispose(); $zip.Dispose() }`],
     {env:{...process.env,TEST_ZIP:archive},windowsHide:true,encoding:'utf8'})
     .trim().split(/\r?\n/).map(line=>({name:line.slice(65),sha:line.slice(0,64)}));
-  for (const [archive,files] of [
+  const archives=[
     [cliZip,{'serialduo-cli.exe':cli,'LICENSE':'LICENSE','README.md':null}],
     [mcpb,{'server/serialduo-mcp.exe':headless,'LICENSE':'LICENSE','manifest.json':'packaging/mcpb/manifest.json'}],
-  ]) {
+  ];
+  const desktop=process.env.SERIALDUO_DESKTOP_EXE;
+  if (desktop) {
+    const app=readFileSync(desktop);
+    for (const asset of readdirSync('dist/assets')) {
+      assert(app.includes(asset),'Missing or stale frontend asset: '+asset);
+    }
+    assert(!app.includes('com.serialduo.integration'));
+    for (const exe of [desktop,cli,headless]) assert(!readFileSync(exe).includes('Memory loopback'),exe);
+    const zip=join(dirname(dirname(desktop)), 'SerialDuo-'+version+'-windows-x64.zip');
+    archives.push([zip,{'SerialDuo.exe':desktop,'serialduo-cli.exe':cli,'serialduo-mcp.exe':headless,'LICENSE':'LICENSE','README.md':null}]);
+  }
+  for (const [archive,files] of archives) {
     const items=entries(archive);
     assert.deepEqual(items.map(i=>i.name).sort(),Object.keys(files).sort());
     for(const item of items) if(files[item.name]) assert.equal(item.sha,sha(files[item.name]));
@@ -143,26 +155,10 @@ test('portable marker isolates data, explicit home takes priority',{timeout:1500
   box.command('--home',box.home,'stop');
 });
 
-const oldArchive=resolve('build/2.2.2/serialduo-cli-2.2.2-windows-x64.zip');
 if (existsSync(oldArchive)) test('graceful upgrade against the verified v2.2.2 CLI archive',{timeout:20000},t=>{
-  const box=sandbox(t,cli);
-  const old=join(box.app,'cli-v2.exe');
-  assert.equal(sha(oldArchive),'89cb53f829df2cd97cb5c8e678af916c18e850ebdebea540bbc968ccd1c4e44b');
-  execFileSync('powershell.exe',['-NoProfile','-Command',
-    'Add-Type -AssemblyName System.IO.Compression.FileSystem; $zip=[IO.Compression.ZipFile]::OpenRead($env:TEST_ZIP); try { [IO.Compression.ZipFileExtensions]::ExtractToFile($zip.GetEntry("serialduo-cli.exe"),$env:TEST_EXE) } finally { $zip.Dispose() }'],
-    {env:{...box.env,TEST_ZIP:oldArchive,TEST_EXE:old},windowsHide:true});
-  box.env.SERIALDUO_HOME=join(box.env.LOCALAPPDATA,'SerialDuo');
-  const endpoint=join(box.env.SERIALDUO_HOME,'runtime/service.json');
-  try{
-    box.run(old,['start']);
-    const hello=JSON.parse(readFileSync(endpoint));
-    assert.equal(hello.version,'2.2.2');
-    assert.equal(hello.protocol,1);
-    assert.throws(()=>box.command('status'),{status:3,stderr:/PROTOCOL_INCOMPATIBLE.*stop --legacy/});
-    assert.throws(()=>box.command('stop','--legacy','--force'),{status:2});
-    assert.equal(box.command('stop','--legacy').stopped,true);
-    assert(!existsSync(endpoint));
-  } finally {
-    if(existsSync(endpoint)) box.run(old,['stop']);
-  }
+  const box=legacySandbox(t,cli);
+  assert.throws(()=>box.command('status'),{status:3,stderr:/PROTOCOL_INCOMPATIBLE.*stop --legacy/});
+  assert.throws(()=>box.command('stop','--legacy','--force'),{status:2});
+  assert.equal(box.command('stop','--legacy').stopped,true);
+  assert(!existsSync(box.endpoint));
 });

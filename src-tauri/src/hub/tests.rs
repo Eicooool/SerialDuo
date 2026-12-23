@@ -1,3 +1,9 @@
+mod activity;
+mod config_bundle;
+mod devices;
+mod sequence;
+mod v23;
+
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::io::{Read, Write};
@@ -167,6 +173,28 @@ fn receive_until(stream: &mut TcpStream, needle: &[u8]) {
         bytes.push(b[0]);
         assert!(bytes.len() < 8192);
     }
+}
+
+#[test]
+fn live_profile_edits_rebind_the_same_open_device_until_explicitly_disabled() {
+    let rig = Rig::new();
+    config::migrate(&rig.dir.path().join("app"), rig.dir.path(), false).unwrap();
+    let before = rig.state();
+    let profile = json!({"id":"board","alias":"Work bench","match":{"port_fallback":NAME},
+        "serial":before["config"]});
+    let save = |value: Value| {
+        rig.call("gui", "save_profiles", json!({"profiles":value}))
+            .unwrap()
+    };
+    save(json!([profile]));
+    assert_eq!(rig.state()["profile_id"], "board");
+    assert_eq!(rig.state()["epoch"], before["epoch"]);
+    save(json!([]));
+    assert!(rig.state()["profile_id"].is_null());
+    rig.call("gui", "close_port", json!({})).unwrap();
+    open(&rig.hub, rig.device.clone(), json!({"apply_profile":false})).unwrap();
+    save(json!([profile]));
+    assert!(rig.state()["profile_id"].is_null());
 }
 
 #[test]
@@ -745,6 +773,9 @@ fn telnet_and_raw_http_are_rejected_before_writing_and_logged() {
     let mut bytes = [0; 4];
     peer.read_exact(&mut bytes).unwrap();
     assert_eq!(&bytes, b"\xff\xffAB");
+    let mut cfg = Shared::default();
+    cfg.settings["approve_hardware_controls"] = json!(false);
+    rig.hub.get(NAME).unwrap().update_access(&cfg).unwrap();
     let mut telnet = rig.client();
     telnet
         .write_all(b"\xff\xfb\0\xff\xfd\0\r\n\r\0\xff\xff\xff\xf3")
@@ -1337,4 +1368,85 @@ fn live_utf8_defers_incomplete_characters_without_losing_raw_bytes() {
         rig.feed(b"\xad");
         assert_eq!(pending.join().unwrap()["text"], "中");
     });
+}
+
+#[test]
+fn ai_notes_reference_one_rx_line_and_never_write_the_device() {
+    let rig = Rig::new();
+    let owner = "mcp:analyst";
+    connect(&rig.hub, owner);
+    rig.call(
+        "gui",
+        "set_permission_policy",
+        json!({"policy":"read_only"}),
+    )
+    .unwrap();
+    let bytes = b"uart ok\r\nuart \x1b[31mtimeout\x1b[0m\r\n";
+    rig.feed(bytes);
+    wait(|| rig.state()["rx_bytes"] == bytes.len());
+    let search = rig
+        .call(owner, "search_history", json!({"keyword":"timeout"}))
+        .unwrap();
+    let row = &search["lines"][0];
+    let args = json!({"seq":row["seq"],"boot_id":row["boot_id"],"quote":"uart timeout",
+        "label":"Missing response","note":"Inspect the TX pin","severity":"warn"});
+    for update in [
+        json!({"quote":"uart"}),
+        json!({"quote":"not present"}),
+        json!({"boot_id":999}),
+        json!({"quote":" "}),
+        json!({"seq":0}),
+        json!({"severity":"fatal"}),
+        json!({"label":"X".repeat(121)}),
+    ] {
+        let mut bad = args.clone();
+        bad.as_object_mut()
+            .unwrap()
+            .extend(update.as_object().unwrap().clone());
+        assert_eq!(
+            rig.call(owner, "annotate_log", bad).unwrap_err().code,
+            InvalidParams
+        );
+    }
+    assert_eq!(
+        rig.call("gui", "annotate_log", args.clone())
+            .unwrap_err()
+            .code,
+        PermissionDenied
+    );
+    assert!(rig
+        .call(owner, "report_finding", json!({"label":"No detail"}))
+        .is_err());
+    let port = rig.hub.get(NAME).unwrap();
+    let mut cfg = Shared::default();
+    let details = json!({"label":"UART issue","note":"One timeout, root cause unconfirmed","severity":"error"});
+    cfg.settings["ai_findings"] = json!(false);
+    port.update_access(&cfg).unwrap();
+    let denied = rig
+        .call(owner, "report_finding", details.clone())
+        .unwrap_err();
+    assert_eq!(denied.code, PermissionDenied);
+    assert_eq!(denied.details["setting"], "ai_findings");
+    let annotation = rig.call(owner, "annotate_log", args.clone()).unwrap();
+    cfg.settings["ai_findings"] = json!(true);
+    cfg.settings["ai_annotations"] = json!(false);
+    port.update_access(&cfg).unwrap();
+    let denied = rig.call(owner, "annotate_log", args).unwrap_err();
+    assert_eq!(denied.code, PermissionDenied);
+    assert_eq!(denied.details["setting"], "ai_annotations");
+    let finding = rig.call(owner, "report_finding", details).unwrap();
+    let history = rig
+        .call(owner, "search_history", json!({"kinds":["marker"]}))
+        .unwrap();
+    let lines = history["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[1]["seq"], finding["seq"]);
+    assert_eq!(lines[1]["meta"]["ai_kind"], "finding");
+    assert_eq!(lines[0]["seq"], annotation["seq"]);
+    assert_eq!(lines[0]["source"], owner);
+    assert_eq!(lines[0]["meta"]["ai_kind"], "annotation");
+    assert_eq!(lines[0]["meta"]["target_seq"], row["seq"]);
+    assert_eq!(lines[0]["meta"]["target_boot_id"], row["boot_id"]);
+    assert_eq!(lines[0]["meta"]["quote"], "uart timeout");
+    assert!(rig.device.writes.lock().is_empty());
 }

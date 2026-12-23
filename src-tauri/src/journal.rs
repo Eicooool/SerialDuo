@@ -315,10 +315,15 @@ fn worker(mut ring: Ring, port: &str, rx: Receiver<JournalCmd>, health: &Health)
                                 if e.kind == EventKind::Rx
                                     && e.epoch == event.epoch
                                     && e.boot_id == event.boot_id
+                                    && e.seq == event.seq + 1
                                     && e.ts_ms.abs_diff(event.ts_ms) <= 10
                                     && b.len() + bytes.len() <= 4096
                                     && event.stream_end + b.len() as u64 == e.stream_end =>
                             {
+                                // Live rows keep their individual sequence numbers after disk coalescing.
+                                if event.meta.is_none() {
+                                    event.meta = Some(serde_json::json!({"first_seq":event.seq}));
+                                }
                                 bytes.extend_from_slice(&b);
                                 event.stream_end = e.stream_end;
                                 event.seq = e.seq;
@@ -383,14 +388,17 @@ impl Journal {
             boot,
         ))
     }
-    pub fn record(&self, event: JournalEvent, bytes: &[u8]) {
+    pub fn record(&self, event: JournalEvent, bytes: &[u8]) -> u64 {
         if self
             .sender
-            .send(JournalCmd::Event(event, bytes.to_vec()))
+            .try_send(JournalCmd::Event(event, bytes.to_vec()))
             .is_err()
         {
-            self.health.lock().0 += 1;
+            let mut health = self.health.lock();
+            health.0 += 1;
+            return health.0;
         }
+        0
     }
     pub fn sync(&self, config: Option<LogConfig>) -> Result<oneshot::Receiver<io::Result<()>>> {
         let (tx, rx) = oneshot::channel();
@@ -398,9 +406,19 @@ impl Journal {
             Some(c) => JournalCmd::Reconfigure(c, tx),
             None => JournalCmd::Flush(tx),
         };
-        self.sender
-            .send(cmd)
-            .map_err(|_| ErrorPayload::io("", "Journal worker stopped"))?;
+        match self.sender.try_send(cmd) {
+            Ok(()) => (),
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                return Err(ErrorPayload::io("", "Journal worker stopped"))
+            }
+            Err(mpsc::TrySendError::Full(cmd)) => {
+                // Never wait for disk space while the caller holds the port state lock.
+                let sender = self.sender.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _ = sender.send(cmd);
+                });
+            }
+        }
         Ok(rx)
     }
     pub fn status(&self) -> (u64, Option<ErrorPayload>) {
@@ -414,15 +432,4 @@ impl Drop for Journal {
             let _ = worker.join();
         }
     }
-}
-
-#[cfg(feature = "desktop")]
-pub fn export(root: &Path, port: &str, encoding: &str, path: &Path) -> crate::Result<()> {
-    export_log(
-        root,
-        &serde_json::json!({"port":port,"destination":path,"encoding":encoding,
-        "include_timestamps":false,"include_tx":false}),
-    )
-    .map(|_| ())
-    .map_err(crate::err)
 }

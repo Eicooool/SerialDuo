@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.3.0 — 2026-12-23
+
+- The desktop, CLI and MCP clients share one IPC v2 service. Close active ports in the old service before upgrading from 2.2.x or earlier. SerialDuo backs up and migrates existing configuration on first start.
+- The desktop streams terminal output, approvals, trigger matches and connection changes. Stopping the service keeps the window open.
+- Use device profiles, write policies and timed locks to share a port. Suspend it for flashing and resume the same session afterwards.
+- The segmented journal retains RX, TX and lifecycle events. Logs from earlier releases remain readable. The CLI and all 26 MCP tools can run without WebView2.
+- Track MCP activity per port, review the purpose and expected result of a write, and open AI annotations and findings in live output or history. Each feature has its own switch under Settings → AI collaboration.
+- Telnet now uses a dynamically assigned loopback port by default. Copy the current address from the permission menu or read `telnet` from `status`. Raw TCP is optional.
+- Use `execute` and `wait` to automate a serial session, `wrap` to hand the port to another program and `diff-boots` to compare startup logs. Nine MCP resource types expose ports, profiles, command presets, plot statistics, screen snapshots, captures and incidents.
+
 ## 2.2.2 — 2026-12-18
 
 - The standalone Windows x64 CLI runs without WebView2. Open ports, read or follow output, send text and search saved history from scripts. The desktop executable supports the same commands.

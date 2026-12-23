@@ -12,9 +12,7 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      - run: node scripts/check-version.mjs --backend
-      - if: startsWith(github.ref, 'refs/tags/v')
-        run: node scripts/check-version.mjs
+      - run: node scripts/check-version.mjs
       - run: npm test
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
       - run: cargo clippy --locked --all-targets --manifest-path src-tauri/Cargo.toml -- -D warnings
@@ -25,6 +23,7 @@ jobs:
       - run: npm run portable
       - run: ./scripts/mcpb.ps1 -UpdateMetadata
       - run: cargo test --locked --features custom-protocol --manifest-path src-tauri/Cargo.toml
+      - run: node --test tests/desktop.test.mjs
       - run: node --test tests/portable.test.mjs tests/cli.test.mjs
         env:
           SERIALDUO_DESKTOP_EXE: portable/SerialDuo/SerialDuo.exe

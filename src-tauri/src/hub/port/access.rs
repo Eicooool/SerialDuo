@@ -17,17 +17,9 @@ impl Access {
             .flatten()
         {
             let pattern = rule.as_str().ok_or("Expected a command pattern")?;
-            // A word boundary after '/' or '=' misses an end of line and absolute paths.
-            let effective = if pattern
-                == r"(?i)\b(flash_erase|mkfs|dd\s+if=|rm\s+-rf\s+/|format|erase_all)\b"
-            {
-                r"(?i)\b((flash_erase|mkfs|format|erase_all)\b|dd\s+if=|rm\s+-rf\s+/)"
-            } else {
-                pattern
-            };
             danger.push((
                 pattern.into(),
-                Regex::new(effective)
+                Regex::new(pattern)
                     .map_err(|e| ErrorPayload::invalid("dangerous_command_patterns", e))?,
             ));
         }
@@ -62,44 +54,75 @@ impl State {
 }
 
 impl Port {
+    #[cfg(test)]
     pub fn update_access(&self, cfg: &Shared) -> Result<()> {
-        let access = Access::new(&cfg.settings)?;
-        let id = self.state.lock().profile["id"].clone();
-        let profile = cfg
-            .devices()
-            .iter()
-            .find(|p| p["id"] == id)
-            .unwrap_or(&Value::Null);
-        let mut watcher = trigger::Watcher::new(profile, &cfg.settings)?;
-        let mut state = self.state.lock();
-        let mut current = self.access.write();
-        let profile_changed = state.profile != *profile;
-        if profile_changed
-            || current.settings["dangerous_command_patterns"]
-                != cfg.settings["dangerous_command_patterns"]
-        {
-            std::mem::take(&mut state.authority).cancel();
-            state.grants.clear();
-        }
-        if profile_changed {
-            state.boot_patterns = Self::boot_patterns(&profile["boot_patterns"]);
-            state.profile = profile.clone();
-        }
-        if profile_changed
-            || ["error_words", "warning_words", "encoding"]
-                .iter()
-                .any(|&k| current.settings[k] != cfg.settings[k])
-        {
-            let previous = state.watcher.as_ref().unwrap();
-            watcher.error_count = previous.error_count;
-            watcher.warning_count = previous.warning_count;
-            state.watcher = Some(watcher);
-        }
-        *current = access;
-        if profile_changed {
-            self.changed_state(&state);
-        }
+        self.prepare_access(cfg)?();
         Ok(())
+    }
+    pub fn prepare_access<'a>(&'a self, cfg: &'a Shared) -> Result<impl FnOnce() + 'a> {
+        let access = Access::new(&cfg.settings)?;
+        let profile = {
+            let state = self.state.lock();
+            if state.match_profile {
+                config::resolve_profile(
+                    cfg.devices(),
+                    &self.name,
+                    state.hwid.as_str().unwrap_or(""),
+                    state.usb_location.as_str(),
+                )
+            } else {
+                cfg.devices()
+                    .iter()
+                    .find(|p| p["id"] == state.profile["id"])
+            }
+        }
+        .unwrap_or(&Value::Null);
+        let mut watcher = trigger::Watcher::new(profile, &cfg.settings)?;
+        Ok(move || {
+            let mut state = self.state.lock();
+            let mut current = self.access.write();
+            let profile_changed = state.profile != *profile;
+            if profile_changed
+                || ["dangerous_command_patterns", "approve_hardware_controls"]
+                    .iter()
+                    .any(|&k| current.settings[k] != cfg.settings[k])
+            {
+                std::mem::take(&mut state.authority).cancel();
+                state.grants.clear();
+            }
+            if profile_changed {
+                state.boot_patterns = Self::boot_patterns(&profile["boot_patterns"]);
+                state.profile = profile.clone();
+            }
+            if profile_changed
+                || ["error_words", "warning_words", "encoding"]
+                    .iter()
+                    .any(|&k| current.settings[k] != cfg.settings[k])
+            {
+                let previous = state.watcher.as_ref().unwrap();
+                watcher.error_count = previous.error_count;
+                watcher.warning_count = previous.warning_count;
+                state.watcher = Some(watcher);
+            }
+            let mut changed = profile_changed;
+            if cfg.settings["ai_activity"] == false {
+                changed |= !state.ai_activities.is_empty() || !state.ai_reads.is_empty();
+                state.ai_activities.clear();
+                state.ai_reads.clear();
+            }
+            if cfg.settings["ai_command_intent"] == false {
+                for (info, _) in state.executing.values_mut() {
+                    if let Some(fields) = info.as_object_mut() {
+                        changed |= fields.remove("purpose").is_some();
+                        changed |= fields.remove("expected_result").is_some();
+                    }
+                }
+            }
+            *current = access;
+            if changed {
+                self.changed_state(&state);
+            }
+        })
     }
     fn locked(&self, s: &State) -> ErrorPayload {
         WriteLocked.error("Write lock required, bytes were not sent",json!({"port":self.name,"holder":s.owner,
@@ -220,18 +243,33 @@ impl Port {
             return Err(ErrorPayload::invalid("policy", "unknown permission policy"));
         }
         std::mem::take(&mut s.authority).cancel();
+        let leaving = s.policy == "exclusive" && policy != "exclusive";
         s.policy = policy.into();
         s.grants.clear();
-        self.changed_state(&s);
-        Ok(json!({"port":self.name,"permission_policy":policy}))
+        if policy == "exclusive"
+            && args["take_lock"] != false
+            && (s.owner.is_none() || s.owner.as_deref() == Some("gui") && !s.executing.is_empty())
+        {
+            self.set_holder(&mut s, Some("gui"), 0);
+        } else if leaving && s.owner.as_deref() == Some("gui") && args["release_lock"] != false {
+            self.set_holder(&mut s, None, 0);
+        }
+        self.lock_event(&mut s, &req.owner);
+        Ok(json!({"port":self.name,"permission_policy":policy,
+            "input_mode":if s.owner.is_some(){"locked"}else{"shared"},"write_lock":s.owner,
+            "write_lock_name":s.owner.as_deref().map(|id|self.label(&s,id)),"write_lock_expires_at_ms":s.expires_at_ms}))
     }
-    pub fn tick(&self) {
+    pub fn tick(&self, time: i64) {
         let mut s = self.state.lock();
-        let time = now();
+        self.watch(&mut s, &[]);
         s.grants.retain(|_, t| *t > time);
+        let previous = s.ai_activities.len();
+        s.ai_activities.retain(|_, a| a.expires_at_ms > time);
         if s.expires_at_ms.is_some_and(|t| t <= time) {
             self.set_holder(&mut s, None, 0);
             self.lock_event(&mut s, "");
+        } else if s.ai_activities.len() != previous {
+            self.changed_state(&s);
         }
         if let Some(v) = s.suspended.as_mut() {
             if !v.warned && v.expires_at_ms <= time {
@@ -251,6 +289,7 @@ impl Port {
         summary: &str,
         len: usize,
         rule: Option<&str>,
+        intent: Option<&CommandIntent>,
     ) -> Result<()> {
         let id = format!("apr_{}", Uuid::new_v4().simple());
         let timeout = self.access.read().timeout;
@@ -272,9 +311,12 @@ impl Port {
             )
         };
         self.sessions.approvals.lock().insert(id.clone(), tx);
-        let data = json!({"approval_id":id,"port":self.name,"owner":req.owner,"client_name":client_name,"op":op,
-            "summary":summary.chars().take(512).collect::<String>(),"byte_len":len,"matched_danger_rule":rule,
+        let mut data = json!({"approval_id":id,"port":self.name,"owner":req.owner,"client_name":client_name,"op":op,
+            "summary":if op == "run_sequence" { summary.to_owned() } else { summary.chars().take(512).collect::<String>() },"byte_len":len,"matched_danger_rule":rule,
             "profile_notes":notes,"expires_at_ms":now()+timeout as i64*1000});
+        if let Some(intent) = intent {
+            intent.attach(self, &mut data);
+        }
         let Some(gui) = self.sessions.events.request_approval(&self.name, data) else {
             self.sessions.approvals.lock().remove(&id);
             return Err(denied("no_gui"));
@@ -307,20 +349,27 @@ impl Port {
         }
         Ok(())
     }
-    pub(super) fn needs_approval(&self, s: &State, req: &Request) -> bool {
+    pub(super) fn needs_approval(&self, s: &State, req: &Request, op: &str) -> bool {
         req.owner != "gui"
-            && s.policy == "approve_write"
+            && (s.policy == "approve_write"
+                || s.policy == "shared"
+                    && matches!(
+                        op,
+                        "control_lines" | "send_break" | "reconfigure_port" | "suspend_port"
+                    )
+                    && self.access.read().settings["approve_hardware_controls"] != false)
             && !s.grants.get(&req.owner).is_some_and(|v| *v > now())
     }
 
     // Inspect the actual bytes at the head of the queue so split writes cannot bypass a rule.
     pub(super) async fn reserve(
-        &self,
+        self: &Arc<Self>,
         req: &Request,
         op: &str,
         data: &[u8],
         controls: &Value,
-    ) -> Result<(Arc<dyn Device>, u64, u64, u32)> {
+        intent: Option<&CommandIntent>,
+    ) -> Result<sequence::Writer> {
         let ticket = {
             let mut s = self.state.lock();
             self.writable(&s, req, op)?;
@@ -341,7 +390,7 @@ impl Port {
             s.queue.push_back((ticket, req.owner.clone()));
             ticket
         };
-        let mut approved = false;
+        let mut approval: Option<CancellationToken> = None;
         let result = loop {
             let changed = self.changed.notified();
             let prompt = {
@@ -352,51 +401,82 @@ impl Port {
                 if !s.queue.iter().any(|(t, _)| *t == ticket) {
                     break Err(req.cancelled());
                 }
+                if approval
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+                {
+                    break Err(req.cancelled());
+                }
                 if !s.writing && s.queue.front().unwrap().0 == ticket {
-                    let summary = if data.is_empty() {
-                        controls.to_string()
+                    let steps = controls["steps"]
+                        .as_array()
+                        .filter(|_| op == "run_sequence");
+                    let approval_op = if steps.is_some_and(|steps| {
+                        steps.iter().any(|step| {
+                            matches!(step["op"].as_str(), Some("control_lines" | "send_break"))
+                        })
+                    }) {
+                        "control_lines"
                     } else {
-                        String::from_utf8_lossy(data).into_owned()
+                        op
                     };
-                    let rule = if req.owner != "gui" && !approved && !data.is_empty() {
-                        let combined =
-                            format!("{}{summary}", String::from_utf8_lossy(&s.input_line));
+                    let input = String::from_utf8_lossy(data);
+                    let rule = if req.owner != "gui" && approval.is_none() && !data.is_empty() {
+                        let combined = format!("{}{input}", String::from_utf8_lossy(&s.input_line));
                         self.access
                             .read()
                             .danger
                             .iter()
-                            .find(|(_, re)| re.is_match(&summary) || re.is_match(&combined))
+                            .find(|(_, re)| {
+                                re.is_match(&input)
+                                    || re.is_match(&combined)
+                                    || steps.is_some_and(|steps| {
+                                        steps.iter().any(|step| {
+                                            step["text"]
+                                                .as_str()
+                                                .is_some_and(|text| re.is_match(text))
+                                        })
+                                    })
+                            })
                             .map(|(rule, _)| rule.clone())
                     } else {
                         None
                     };
-                    if !approved && (rule.is_some() || self.needs_approval(&s, req)) {
-                        Some((summary, rule))
+                    // Line editing across steps can change the command that Enter will submit.
+                    let edited = req.owner != "gui"
+                        && steps.is_some()
+                        && data.iter().any(|b| matches!(b, 8 | 21 | 127));
+                    if approval.is_none()
+                        && (edited || rule.is_some() || self.needs_approval(&s, req, approval_op))
+                    {
+                        let summary = if steps.is_some() {
+                            controls["steps"].to_string()
+                        } else if data.is_empty() {
+                            controls.to_string()
+                        } else {
+                            input.into_owned()
+                        };
+                        Some((summary, rule, s.authority.clone()))
                     } else {
                         s.queue.pop_front();
                         s.writing = true;
-                        if !data.is_empty() {
+                        if !data.is_empty() && op != "run_sequence" {
                             s.sequence += 1;
                         }
-                        break Ok((
-                            s.device.as_ref().unwrap().clone(),
-                            s.end,
-                            s.sequence,
-                            s.config.baudrate,
-                        ));
+                        break Ok(sequence::Writer::new(self, req, &s));
                     }
                 } else {
                     None
                 }
             };
-            if let Some((summary, rule)) = prompt {
+            if let Some((summary, rule, authority)) = prompt {
                 if let Err(e) = self
-                    .approve(req, op, &summary, data.len(), rule.as_deref())
+                    .approve(req, op, &summary, data.len(), rule.as_deref(), intent)
                     .await
                 {
                     break Err(e);
                 }
-                approved = true;
+                approval = Some(authority);
             } else {
                 tokio::select! {_=changed=>(),_=req.cancel.cancelled()=>()}
             }

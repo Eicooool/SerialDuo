@@ -1,10 +1,14 @@
 mod access;
+mod activity;
 mod execute;
 mod hardware;
 mod incident;
+mod plot;
+mod sequence;
 use super::capture::Output;
 use super::*;
 use crate::journal::{EventKind as Kind, Journal, JournalEvent};
+use activity::{Activity, CommandIntent};
 use base64::{engine::general_purpose::STANDARD, Engine};
 #[cfg(not(windows))]
 use encoding_rs::Encoding;
@@ -21,24 +25,31 @@ pub(super) const PAGE: usize = 65536;
 struct State {
     config: Config,
     hwid: Value,
+    usb_location: Value,
+    usb_interface: Value,
     profile: Value,
+    match_profile: bool,
     boot_patterns: Vec<String>,
     device: Option<Arc<dyn Device>>,
     journal: Option<Journal>,
+    last_overflow: Option<Instant>,
     error: Option<ErrorPayload>,
     bytes: VecDeque<u8>,
     end: u64,
     tx_bytes: u64,
     tx: vt::Transmit,
     watcher: Option<trigger::Watcher>,
+    plot: plot::Plot,
     last_ts: i64,
     sequence: u64,
     seq: u64,
     boot_id: u32,
-    rx_marks: VecDeque<(u64, i64)>,
+    rx_marks: VecDeque<RxMark>,
     boot_line: Vec<u8>,
     last_pattern: Option<Instant>,
     executing: BTreeMap<String, (Value, CancellationToken)>,
+    ai_activities: BTreeMap<String, Activity>,
+    ai_reads: BTreeMap<(String, u64), Value>,
     suspended: Option<hardware::Suspension>,
     interruption: CancellationToken,
     authority: CancellationToken,
@@ -65,6 +76,8 @@ impl State {
             std::mem::take(&mut self.authority).cancel();
         }
         self.grants.remove(owner);
+        self.ai_activities.remove(owner);
+        self.ai_reads.retain(|(client, _), _| client != owner);
         self.queue.retain(|(_, id)| id != owner);
         if let Some((_, stop)) = self.clients.remove(owner) {
             stop.cancel();
@@ -77,6 +90,8 @@ impl State {
         self.owner = None;
         self.expires_at_ms = None;
         self.interruption.cancel();
+        self.ai_activities.clear();
+        self.ai_reads.clear();
         self.queue.clear();
         for (_, (_, cancel)) in std::mem::take(&mut self.clients) {
             cancel.cancel();
@@ -89,6 +104,7 @@ pub(super) struct Port {
     access: RwLock<access::Access>,
     transition: Mutex<()>,
     telnet: Option<String>,
+    telnet_mode: String,
     raw_tcp: Option<String>,
     logs: RwLock<LogConfig>,
     state: Mutex<State>,
@@ -107,15 +123,83 @@ pub(super) struct Chunk {
     pub connected: bool,
     pub suspended: bool,
     error: Option<ErrorPayload>,
-    spans: Vec<Value>,
+    spans: Vec<RxSpan>,
+}
+
+struct RxMark {
+    end: u64,
+    ts_ms: i64,
+    seq: u64,
+    boot_id: u32,
+}
+
+#[derive(Serialize)]
+struct RxSpan {
+    offset: usize,
+    len: usize,
+    ts_ms: i64,
+    seq: u64,
+    boot_id: u32,
+}
+
+impl Chunk {
+    fn lines(&self, encoding: &str, strip: bool) -> Result<Vec<Value>> {
+        let mut rows = Vec::new();
+        let mut start = 0;
+        let mut spans = self.spans.iter();
+        let mut span = spans.next();
+        while start < self.bytes.len() {
+            let end = self.bytes[start..]
+                .iter()
+                .position(|b| matches!(b, b'\r' | b'\n'))
+                .map_or(self.bytes.len(), |n| start + n);
+            while span.is_some_and(|s| start >= s.offset + s.len) {
+                span = spans.next();
+            }
+            let s = span.ok_or("Missing RX metadata")?;
+            let raw = decode(&self.bytes[start..end], encoding)?;
+            rows.push(json!({"seq":s.seq,"boot_id":s.boot_id,"ts_ms":s.ts_ms,
+                "text":if strip { journal::strip_ansi(&raw) } else { raw }}));
+            start = end
+                + if self.bytes[end..].starts_with(b"\r\n") {
+                    2
+                } else {
+                    1
+                };
+        }
+        Ok(rows)
+    }
 }
 
 pub(super) fn wire_time(len: usize, baud: u32) -> Duration {
     Duration::from_millis(((len as u64 * 15_000).div_ceil(baud.max(50) as u64) + 3000).max(5000))
 }
 impl Port {
-    pub(super) fn hwid(&self) -> Value {
-        self.state.lock().hwid.clone()
+    pub(super) fn identity(&self) -> Value {
+        let state = self.state.lock();
+        json!({"port":self.name,"hwid":state.hwid,"usb_location":state.usb_location,
+            "usb_interface":state.usb_interface})
+    }
+    pub(super) fn reconnect_args(&self) -> Option<(Value, Value)> {
+        let s = self.state.lock();
+        if s.device.is_some()
+            || s.suspended.is_some()
+            || s.error.is_none()
+            || s.profile["auto_reconnect"] != true
+        {
+            return None;
+        }
+        let mut args = json!({"config":s.config,"hwid":s.hwid,"permission_policy":s.policy});
+        // Never enable a listener or write access that the original session disabled.
+        if self.raw_tcp.is_none() {
+            args["raw_tcp"] = json!(false);
+        }
+        if self.telnet_mode == "disabled"
+            || (self.telnet_mode == "read_only" && s.profile["telnet_mode"] != "disabled")
+        {
+            args["telnet_mode"] = json!(self.telnet_mode);
+        }
+        Some((s.profile.clone(), args))
     }
     pub(super) fn has_profile(&self, id: &Value) -> bool {
         self.state.lock().profile["id"] == *id
@@ -155,6 +239,7 @@ impl Port {
             epoch: Uuid::new_v4().simple().to_string(),
             access: RwLock::new(access::Access::new(&options["settings"])?),
             transition: Mutex::default(),
+            telnet_mode: mode.to_owned(),
             telnet: telnet
                 .as_ref()
                 .map(|l| l.local_addr().map(|a| a.to_string()))
@@ -168,7 +253,10 @@ impl Port {
             state: Mutex::new(State {
                 config,
                 hwid,
+                usb_location: options["usb_location"].clone(),
+                usb_interface: options["usb_interface"].clone(),
                 profile: options["profile"].clone(),
+                match_profile: options["match_profile"] == true,
                 boot_patterns: Self::boot_patterns(&options["boot_patterns"]),
                 device: Some(device.clone()),
                 journal: Some(journal),
@@ -255,13 +343,15 @@ impl Port {
             s.tx.append(s.end, bytes);
         }
         if kind == Kind::Rx {
-            if s.rx_marks.back().is_some_and(|m| m.1 == e.ts_ms) {
-                s.rx_marks.pop_back();
-            }
-            while s.rx_marks.front().is_some_and(|m| m.0 <= s.start()) || s.rx_marks.len() >= 1000 {
+            while s.rx_marks.front().is_some_and(|m| m.end <= s.start()) {
                 s.rx_marks.pop_front();
             }
-            s.rx_marks.push_back((s.end, e.ts_ms));
+            s.rx_marks.push_back(RxMark {
+                end: s.end,
+                ts_ms: e.ts_ms,
+                seq: e.seq,
+                boot_id: e.boot_id,
+            });
         }
         if self.sessions.events.active() {
             e.base64 = STANDARD.encode(bytes);
@@ -284,7 +374,18 @@ impl Port {
             e.base64.clear();
         }
         if let Some(j) = &s.journal {
-            j.record(e, bytes);
+            let dropped = j.record(e, bytes);
+            if dropped > 0
+                && s.last_overflow
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+            {
+                s.last_overflow = Some(Instant::now());
+                self.sessions.events.emit(
+                    "journal_overflow",
+                    &self.name,
+                    json!({"journal_dropped_events":dropped}),
+                );
+            }
         }
     }
     pub fn reject(&self, peer: &str, raw: bool) {
@@ -318,7 +419,10 @@ impl Port {
                 break;
             }
             match result {
-                Ok(0) => continue,
+                Ok(0) => {
+                    self.watch(&mut s, &[]);
+                    continue;
+                }
                 Ok(n) => {
                     let data = &bytes[..n];
                     let discard = (s.bytes.len() + n).saturating_sub(CAPACITY);
@@ -441,12 +545,13 @@ impl Port {
     }
     pub fn leave(&self, owner: &str) {
         let mut s = self.state.lock();
-        let changed = s.clients.contains_key(owner) || s.owner.as_deref() == Some(owner);
+        let changed = s.clients.contains_key(owner) || s.ai_activities.contains_key(owner);
+        let reads = s.ai_reads.len();
         let released = s.owner.as_deref() == Some(owner);
         s.leave(owner);
         if released {
             self.lock_event(&mut s, owner);
-        } else if changed {
+        } else if changed || reads != s.ai_reads.len() {
             self.changed_state(&s);
         }
         self.changed.notify_waiters();
@@ -488,6 +593,7 @@ impl Port {
     }
     fn snapshot_locked(&self, s: &State) -> Value {
         let (dropped, error) = s.journal.as_ref().map(Journal::status).unwrap_or_default();
+        let time = now();
         let mut clients = s.clients.values().map(|p| p.0.clone()).collect::<Vec<_>>();
         clients.extend(
             self.sessions
@@ -503,6 +609,8 @@ impl Port {
             "input_mode":if s.owner.is_some(){"locked"}else{"shared"},"write_lock":s.owner,
             "write_lock_name":s.owner.as_deref().map(|id|self.label(s,id)),"write_lock_expires_at_ms":s.expires_at_ms,
             "active_executions":s.executing.values().map(|v|&v.0).collect::<Vec<_>>(),"write_sequence":s.sequence,
+            "ai_activities":s.ai_activities.values().filter(|a|a.expires_at_ms > time).collect::<Vec<_>>(),
+            "ai_reads":s.ai_reads.values().collect::<Vec<_>>(),
             "cursor_start":self.cursor(s.start()),"cursor_end":self.cursor(s.end),"rx_bytes":s.end,"tx_bytes":s.tx_bytes,
             "telnet":self.telnet,"raw_tcp":self.raw_tcp,"terminal_clients":s.clients.len(),"clients":clients,
             "pending_writes":s.queue.len(),"write_in_progress":s.writing,
@@ -581,14 +689,20 @@ impl Port {
                     let next = begin + bytes.len() as u64;
                     let mut spans = Vec::new();
                     let mut cursor = begin;
-                    for &(end, ts) in &s.rx_marks {
+                    let first = s.rx_marks.partition_point(|m| m.end <= begin);
+                    for mark in s.rx_marks.range(first..) {
                         if cursor >= next {
                             break;
                         }
-                        if end > cursor {
-                            spans.push(json!({"offset":cursor-begin,"len":end.min(next)-cursor,"ts_ms":ts}));
-                            cursor = end.min(next);
-                        }
+                        let end = mark.end.min(next);
+                        spans.push(RxSpan {
+                            offset: (cursor - begin) as usize,
+                            len: (end - cursor) as usize,
+                            ts_ms: mark.ts_ms,
+                            seq: mark.seq,
+                            boot_id: mark.boot_id,
+                        });
+                        cursor = end;
                     }
                     return Ok(Chunk {
                         bytes,
@@ -606,10 +720,27 @@ impl Port {
         }
     }
     pub async fn read_output(&self, req: &Request, args: &Value) -> Result<Value> {
-        let offset = self
+        let mut offset = self
             .offset(args)?
             .unwrap_or_else(|| self.state.lock().start());
-        let max = number(args, "max_bytes", 1, 65536, 16384)? as usize;
+        let mut max = number(args, "max_bytes", 1, 65536, 16384)? as usize;
+        // A page of one-byte frames with both metadata arrays must fit the 4 MiB IPC limit.
+        if args["include_line_meta"] == true || args["include_spans"] == true {
+            max = max.min(16384);
+        }
+        if args.get("tail_lines").is_some() {
+            let mut remaining = number(args, "tail_lines", 1, 10000, 0)?;
+            let s = self.state.lock();
+            for i in (0..s.bytes.len().saturating_sub(1)).rev() {
+                if s.bytes[i] == b'\n' || s.bytes[i] == b'\r' && s.bytes[i + 1] != b'\n' {
+                    remaining -= 1;
+                    if remaining == 0 {
+                        offset = offset.max(s.start() + i as u64 + 1);
+                        break;
+                    }
+                }
+            }
+        }
         let seconds = seconds(args, "wait_seconds", 0., 30., 0.)?;
         let idle = Duration::from_millis(number(args, "idle_ms", 0, 5000, 0)?);
         let encoding = text(args, "encoding", Some("utf-8"))?;
@@ -640,7 +771,10 @@ impl Port {
         let mut out = json!({"port":self.name,"text":if args["strip_ansi"]!=false{journal::strip_ansi(&text)}else{text},
             "cursor":self.cursor(chunk.next),"bytes_lost":chunk.lost,"has_more":chunk.more,
             "connected":chunk.connected,"suspended":chunk.suspended,"error":chunk.error,
-            "first_ts_ms":chunk.spans.first().map(|s|&s["ts_ms"]),"last_ts_ms":chunk.spans.last().map(|s|&s["ts_ms"])});
+            "first_ts_ms":chunk.spans.first().map(|s|s.ts_ms),"last_ts_ms":chunk.spans.last().map(|s|s.ts_ms)});
+        if args["include_line_meta"] == true {
+            out["lines"] = Value::Array(chunk.lines(encoding, args["strip_ansi"] != false)?);
+        }
         if args["include_base64"] == true {
             out["base64"] = json!(STANDARD.encode(&chunk.bytes));
         }
@@ -657,64 +791,50 @@ impl Port {
         data: Vec<u8>,
         exec: Option<&str>,
     ) -> Result<(u64, u64)> {
+        self.write_with_intent(req, op, data, exec, None, &Value::Null)
+            .await
+    }
+    async fn write_with_intent(
+        self: &Arc<Self>,
+        req: &Request,
+        op: &str,
+        data: Vec<u8>,
+        exec: Option<&str>,
+        intent: Option<CommandIntent>,
+        args: &Value,
+    ) -> Result<(u64, u64)> {
         if !(1..=PAGE).contains(&data.len()) {
             return Err("Encoded input must be 1..65536 bytes".into());
         }
-        let (device, cursor, seq, baud) = self.reserve(req, op, &data, &Value::Null).await?;
-        let port = self.clone();
-        let req = req.clone();
+        let delay = if matches!(op, "send" | "send_bytes") && !args.is_null() {
+            let s = self.state.lock();
+            let configured = |key: &str| s.profile[key].as_u64().unwrap_or(0);
+            (
+                number(
+                    args,
+                    "char_delay_ms",
+                    0,
+                    100,
+                    configured("send_delay_char_ms"),
+                )?,
+                number(
+                    args,
+                    "line_delay_ms",
+                    0,
+                    2000,
+                    configured("send_delay_line_ms"),
+                )?,
+            )
+        } else {
+            (0, 0)
+        };
+        let writer = self
+            .reserve(req, op, &data, &Value::Null, intent.as_ref())
+            .await?;
         let exec = exec.map(str::to_owned);
         blocking(move || {
-            let deadline = Instant::now() + wire_time(data.len(), baud);
-            let mut written = 0;
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
-                while written < data.len() {
-                    req.check()?;
-                    if port.stopped.is_cancelled() {
-                        return Err(req.cancelled());
-                    }
-                    let wait = deadline.checked_duration_since(Instant::now()).ok_or_else(|| ErrorPayload::io(&port.name, "Serial write timed out"))?;
-                    let n = device.write(&data[written..], wait, &req.cancel).map_err(|e| if req.cancel.is_cancelled() { req.cancelled() } else { ErrorPayload::io(&port.name, e) })?;
-                    if n == 0 || n > data.len() - written {
-                        return Err(ErrorPayload::io(&port.name, "Serial write made no progress"));
-                    }
-                    written += n;
-                }
-                Ok(())
-            }))
-            .unwrap_or_else(|_| Err(ErrorPayload::io(&port.name, "Serial writer panicked")));
-            drop(device);
-            let mut s = port.state.lock();
-            s.writing = false;
-            port.writer_idle.notify_all();
-            s.tx_bytes += written as u64;
-            if written > 0 {
-                s.track_input(&data[..written]);
-            }
-            let mut meta = json!({"bytes_written":written,"total_bytes":data.len(),"write_sequence":seq});
-            if let Some(id) = exec {
-                meta["exec_id"] = json!(id);
-            }
-            let result = match result {
-                Ok(()) => {
-                    s.renew(&req.owner);
-                    port.record(&mut s, Kind::Tx, &data, &req.owner, Some(meta));
-                    Ok((cursor, seq))
-                }
-                Err(e) => {
-                    let error = if written > 0 {
-                        PartialWrite.error("Partial serial write. Do not retry automatically", json!({"port":port.name,"bytes_written":written,"total_bytes":data.len(),"cause":e.message}))
-                    } else {
-                        e
-                    };
-                    meta["code"] = json!(error.code);
-                    meta["message"] = json!(error.message);
-                    port.record(&mut s, Kind::TxError, &data[..written], &req.owner, Some(meta));
-                    Err(error)
-                }
-            };
-            port.changed.notify_waiters();
-            result
+            writer.transmit(&data, writer.seq, exec.as_deref(), intent.as_ref(), delay)?;
+            Ok((writer.cursor, writer.seq))
         })
         .await
     }
@@ -740,7 +860,10 @@ impl Port {
         };
         if op != "execute" {
             let written = data.len();
-            let (_, seq) = self.write(req, op, data, None).await?;
+            let intent = CommandIntent::parse(args)?;
+            let (_, seq) = self
+                .write_with_intent(req, op, data, None, Some(intent), args)
+                .await?;
             let end = self.state.lock().end;
             return Ok(
                 json!({"port":self.name,"written":written,"write_sequence":seq,"cursor_end":self.cursor(end)}),

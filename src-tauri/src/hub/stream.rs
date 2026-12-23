@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 pub struct StreamFrame {
     pub event: String,
     pub ts_ms: i64,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default)]
     pub port: String,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub data: Value,
@@ -53,12 +53,7 @@ impl Subscriber {
 #[derive(Default)]
 pub struct Events(Mutex<BTreeMap<String, Subscriber>>);
 impl Events {
-    pub fn subscribe(
-        &self,
-        id: &str,
-        args: Value,
-        cancel: CancellationToken,
-    ) -> Result<mpsc::Receiver<Arc<StreamFrame>>> {
+    fn validate(args: &Value) -> Result<()> {
         if !args.is_object()
             || args
                 .get("mode")
@@ -75,6 +70,25 @@ impl Events {
                 "invalid mode, events or ports",
             ));
         }
+        Ok(())
+    }
+    pub fn update_filter(&self, id: &str, args: Value) -> Result<()> {
+        Self::validate(&args)?;
+        // Keep queued approvals and overflow notices when the window goes to the tray.
+        self.0
+            .lock()
+            .get_mut(id)
+            .ok_or("Subscription closed")?
+            .filter = args;
+        Ok(())
+    }
+    pub fn subscribe(
+        &self,
+        id: &str,
+        args: Value,
+        cancel: CancellationToken,
+    ) -> Result<mpsc::Receiver<Arc<StreamFrame>>> {
+        Self::validate(&args)?;
         let (tx, rx) = mpsc::channel(512);
         self.0.lock().insert(
             id.into(),
@@ -140,6 +154,29 @@ impl Events {
             }
         }
     }
+}
+
+#[test]
+fn minimizing_preserves_approvals_and_the_gui_subscription() {
+    let events = Events::default();
+    let mut rx = events
+        .subscribe("gui", json!({"mode":"full"}), CancellationToken::new())
+        .unwrap();
+    let first = events.request_approval("COM1", json!({"id":1})).unwrap();
+    events
+        .update_filter("gui", json!({"mode":"alerts_only"}))
+        .unwrap();
+    events.emit("rx", "COM1", Value::Null);
+    events.emit("tx", "COM1", Value::Null);
+    let second = events.request_approval("COM1", json!({"id":2})).unwrap();
+    events.update_filter("gui", json!({"mode":"full"})).unwrap();
+    events.emit("rx", "COM1", Value::Null);
+    assert_eq!(rx.try_recv().unwrap().data["id"], 1);
+    assert_eq!(rx.try_recv().unwrap().data["id"], 2);
+    assert_eq!(rx.try_recv().unwrap().event, "rx");
+    assert!(!first.is_cancelled() && !second.is_cancelled());
+    events.remove("gui");
+    assert!(first.is_cancelled() && second.is_cancelled());
 }
 
 #[test]

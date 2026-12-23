@@ -3,9 +3,11 @@ use super::*;
 const JSON: &str = "application/json";
 const PLAIN: &str = "text/plain";
 const MD: &str = "text/markdown";
-const RESOURCES: [(&str, &str, &str); 7] = [
+const RESOURCES: [(&str, &str, &str); 9] = [
     ("ports", "Serial ports", JSON),
     ("profiles", "Device profiles", JSON),
+    ("commands", "Command presets", JSON),
+    ("port/{port}/plot", "Plot statistics", JSON),
     ("port/{port}/screen", "Terminal screen", PLAIN),
     ("port/{port}/captures", "Saved captures", JSON),
     ("port/{port}/capture/{capture_id}", "Capture preview", PLAIN),
@@ -58,6 +60,8 @@ impl Call {
         let (op, args, mime) = match segments.as_slice() {
             ["ports"] => ("list_ports", json!({}), JSON),
             ["profiles"] => ("list_profiles", json!({}), JSON),
+            ["commands"] => ("list_commands", json!({}), JSON),
+            ["port", port, "plot"] => ("get_plot_stats", json!({"port":port}), JSON),
             ["port", port, "screen"] => (
                 "get_screen_snapshot",
                 json!({"port":port,"lines":80}),

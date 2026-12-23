@@ -34,6 +34,21 @@ fn size(dir: &Path) -> u64 {
 }
 
 #[test]
+fn saturated_journal_drops_events_and_reports_the_count() {
+    let (sender, rx) = mpsc::sync_channel(1);
+    let journal = Journal {
+        sender,
+        worker: None,
+        health: Health::default(),
+    };
+    assert_eq!(journal.record(event(1, EventKind::Rx, 1), b"a"), 0);
+    assert_eq!(journal.record(event(2, EventKind::Rx, 2), b"b"), 1);
+    assert_eq!(journal.status().0, 1);
+    drop(rx);
+    assert_eq!(journal.record(event(3, EventKind::Rx, 3), b"c"), 2);
+}
+
+#[test]
 fn tiny_packets_are_coalesced_without_loss() {
     let temp = tempfile::tempdir().unwrap();
     let logs = cfg(&temp);
@@ -43,11 +58,21 @@ fn tiny_packets_are_coalesced_without_loss() {
         let len = (n - 1) % 64 + 1;
         end += len;
         j.record(event(n, EventKind::Rx, end), &[b'A'; 64][..len as usize]);
+        if n % 2048 == 0 {
+            j.sync(None).unwrap().blocking_recv().unwrap().unwrap();
+        }
     }
     drop(j);
     assert!(size(&logs.root) < end * 2);
     let mut total = 0;
+    let mut next_seq = 1;
     history::test_records(&logs.root, |e, bytes| {
+        let first = e
+            .meta
+            .as_ref()
+            .map_or(e.seq, |meta| meta["first_seq"].as_u64().unwrap());
+        assert_eq!(first, next_seq);
+        next_seq = e.seq + 1;
         total += bytes.len() as u64;
         assert_eq!(e.stream_end, total);
     });
@@ -125,6 +150,9 @@ fn no_newline_128_mib_stream_has_bounded_lines_and_export() {
     let data = [b'x'; 4096];
     for n in 1..=32768 {
         j.record(event(n, EventKind::Rx, n * 4096), &data);
+        if n % 2048 == 0 {
+            j.sync(None).unwrap().blocking_recv().unwrap().unwrap();
+        }
     }
     drop(j);
     let page = search(&logs.root, &json!({"port":"COM1"})).unwrap();

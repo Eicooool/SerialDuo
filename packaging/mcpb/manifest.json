@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "serialduo",
   "display_name": "SerialDuo",
-  "version": "3.0.0",
+  "version": "2.3.0",
   "description": "Share one Windows COM port between your terminal, Telnet clients and AI assistants over MCP.",
   "long_description": "SerialDuo opens a Windows COM port once in a local service and shares it between the desktop terminal, local Telnet clients such as WindTerm, and AI assistants over MCP. Each session reads at its own pace, saved history stays searchable after disconnect, and write access can be handed off exclusively to one session.\n\nThis bundle includes SerialDuo for Windows x64. It starts the service on demand and shares it with compatible copies of SerialDuo running under the same Windows account.",
   "author": { "name": "Eicooool", "url": "https://github.com/Eicooool" },
@@ -40,7 +40,11 @@
     { "name": "search_capture", "description": "Search a capture with line context and byte offsets" },
     { "name": "get_screen_snapshot", "description": "Inspect normalized screen lines and the current prompt" },
     { "name": "diff_boots", "description": "Compare two boot cycles and report new errors" },
-    { "name": "add_marker", "description": "Mark the journal and optionally save an incident report" }
+    { "name": "add_marker", "description": "Mark the journal and optionally save an incident report" },
+    { "name": "report_activity", "description": "Share or clear a temporary work status on an open port without sending serial input" },
+    { "name": "annotate_log", "description": "Attach an observation to a specific RX line from the shared history of an open port" },
+    { "name": "report_finding", "description": "Record an important finding and its evidence in the shared journal of an open port" },
+    { "name": "run_sequence", "description": "Run ordered send, wait, control, break and sleep steps with approval and a time limit" }
   ],
   "compatibility": { "platforms": ["win32"] }
 }

@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 pub(super) struct Watcher {
     line: Vec<u8>,
-    seen: u64,
+    pending: Option<std::time::Instant>,
     encoding: String,
     rules: Vec<(Regex, Value)>,
     errors: Regex,
@@ -52,7 +52,7 @@ impl Watcher {
         }
         Ok(Self {
             line: Vec::new(),
-            seen: 0,
+            pending: None,
             rules,
             encoding: profile["encoding"]
                 .as_str()
@@ -66,42 +66,67 @@ impl Watcher {
         })
     }
 
-    pub fn feed(&mut self, bytes: &[u8]) -> Vec<(Value, String)> {
+    pub fn feed(&mut self, bytes: &[u8], mut sample: impl FnMut(&str)) -> Vec<(Value, String)> {
         let mut hits = Vec::new();
-        for chunk in bytes.split_inclusive(|b| matches!(*b, b'\r' | b'\n')) {
-            self.line.extend_from_slice(chunk);
-            let end = chunk.last().is_some_and(|b| matches!(*b, b'\r' | b'\n'))
-                || self.line.len() >= 16384;
-            if end || !self.rules.is_empty() {
-                let raw = decode(&self.line, &self.encoding)
-                    .unwrap_or_else(|_| String::from_utf8_lossy(&self.line).into_owned());
-                let line = journal::strip_ansi(raw.trim_end_matches(['\r', '\n']));
-                if !line.is_empty() {
-                    if self.seen & 1 == 0 && self.errors.is_match(&line) {
-                        self.error_count += 1;
-                        self.seen |= 1;
-                    }
-                    if self.seen & 2 == 0 && self.warnings.is_match(&line) {
-                        self.warning_count += 1;
-                        self.seen |= 2;
-                    }
-                    for (i, (regex, rule)) in self.rules.iter().enumerate() {
-                        let bit = 4u64 << i;
-                        if self.seen & bit == 0 && regex.is_match(&line) {
-                            self.seen |= bit;
-                            hits.push((rule.clone(), line.chars().take(512).collect()));
-                        }
-                    }
+        let mut flush = |buf: &mut Vec<u8>| {
+            if buf.is_empty() {
+                return;
+            }
+            let raw = decode(buf, &self.encoding)
+                .unwrap_or_else(|_| String::from_utf8_lossy(buf).into_owned());
+            buf.clear();
+            let line = journal::strip_ansi(&raw);
+            if line.is_empty() {
+                return;
+            }
+            sample(&line);
+            self.error_count += u64::from(self.errors.is_match(&line));
+            self.warning_count += u64::from(self.warnings.is_match(&line));
+            for (regex, rule) in &self.rules {
+                if regex.is_match(&line) {
+                    hits.push((rule.clone(), line.chars().take(512).collect()));
                 }
             }
-            if end {
-                self.line.clear();
-                self.seen = 0;
+        };
+        if bytes.is_empty() {
+            if self
+                .pending
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(200))
+            {
+                flush(&mut self.line);
+                self.pending = None;
+            }
+            return hits;
+        }
+        for &byte in bytes {
+            if matches!(byte, b'\r' | b'\n') {
+                flush(&mut self.line);
+            } else {
+                self.line.push(byte);
+                if self.line.len() == 16384 {
+                    flush(&mut self.line);
+                }
             }
         }
+        self.pending = (!self.line.is_empty()).then(std::time::Instant::now);
         hits
     }
 }
+#[test]
+fn triggers_wait_for_line_boundaries_or_idle_flush() {
+    let mut watcher = Watcher::new(&json!({"triggers":[{"pattern":"fault"}]}), &json!({})).unwrap();
+    for &byte in b"fault" {
+        assert!(watcher.feed(&[byte], |_| panic!()).is_empty());
+    }
+    watcher.pending = Some(std::time::Instant::now() - Duration::from_secs(1));
+    assert_eq!(watcher.feed(&[], |_| {}).len(), 1);
+    assert!(watcher.feed(b"\r\n", |_| panic!()).is_empty());
+    assert_eq!(watcher.feed(b"fault\r\nfault\n", |_| {}).len(), 2);
+    let mut bytes = vec![b'f'; 16384];
+    bytes[16379..].copy_from_slice(b"fault");
+    assert_eq!(watcher.feed(&bytes, |_| {}).len(), 1);
+}
+
 pub(super) fn marker(args: &Value) -> Result<Value> {
     let label = text(args, "label", None)?;
     let note = text(args, "note", Some(""))?;
@@ -203,6 +228,16 @@ pub(super) fn diff(
     )
 }
 
+pub(super) fn offline_bundle(root: &Path, port: &str, cfg: &Shared, meta: Value) -> Result<Value> {
+    let mut seen = cfg.devices().iter().filter(|p| p["last_seen_port"] == port);
+    let profile = config::resolve_profile(cfg.devices(), port, "", None)
+        .or_else(|| seen.next().filter(|_| seen.next().is_none()))
+        .unwrap_or(&Value::Null);
+    let serial = profile.get("serial").unwrap_or(&cfg.settings["defaults"]);
+    let snapshot = json!({"port":port,"config":serial});
+    bundle(root, snapshot, profile.clone(), meta, cfg.settings.clone())
+}
+
 pub(super) fn bundle(
     root: &Path,
     snapshot: Value,
@@ -211,12 +246,11 @@ pub(super) fn bundle(
     settings: Value,
 ) -> Result<Value> {
     let port = text(&snapshot, "port", None)?;
-    let boot = snapshot["boot_id"].as_u64().unwrap_or(0);
     let ts = now();
     let id = format!("{}-{}", ts, &Uuid::new_v4().simple().to_string()[..12]);
     let uri = format!("serialduo://incidents/{id}");
     let mut lines = Vec::new();
-    let args = json!({"port":port,"kinds":["rx","tx","tx_error","disconnect","boot","marker"],"encoding":profile["encoding"].as_str().unwrap_or("utf-8")});
+    let args = json!({"port":port,"kinds":["rx","tx","tx_error","disconnect","boot","marker"],"encoding":profile["encoding"].as_str().or_else(|| settings["encoding"].as_str()).unwrap_or("utf-8")});
     journal::visit(root, &args, true, |mut line| {
         if let Some(s) = line["text"].as_str() {
             line["text"] = json!(s.chars().take(1024).collect::<String>());
@@ -224,6 +258,12 @@ pub(super) fn bundle(
         lines.push(line);
         Ok(lines.len() < 200)
     })?;
+    let boot = snapshot["boot_id"]
+        .as_u64()
+        .or_else(|| lines.first().and_then(|line| line["boot_id"].as_u64()))
+        .ok_or_else(|| {
+            PortNotOpen.error("No recorded session for this port", json!({"port":port}))
+        })?;
     lines.reverse();
     let summary = diff(
         root,
@@ -273,8 +313,27 @@ pub(super) fn bundle(
     Ok(data)
 }
 
-pub(super) fn incidents(root: &Path, id: Option<&str>) -> Result<Value> {
-    static ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9]{13}-[a-f0-9]{12}$").unwrap());
+static ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9]{13}-[a-f0-9]{12}$").unwrap());
+
+pub(super) fn delete_incident(root: &Path, port: &str, id: &str) -> Result<Value> {
+    if !ID.is_match(id) {
+        return Err(ErrorPayload::invalid(
+            "incident_id",
+            "invalid incident identifier",
+        ));
+    }
+    let path = safe_dir(root, port, "incidents", false)?.join(format!("{id}.json"));
+    capture::open_file(&path)?;
+    fs::remove_file(path)?;
+    Ok(json!({"deleted":id}))
+}
+
+pub(super) fn incidents(
+    root: &Path,
+    id: Option<&str>,
+    filter: Option<&str>,
+    limit: usize,
+) -> Result<Value> {
     if id.is_some_and(|id| id != "latest" && !ID.is_match(id)) {
         return Err(ErrorPayload::invalid(
             "incident_id",
@@ -288,6 +347,9 @@ pub(super) fn incidents(root: &Path, id: Option<&str>) -> Result<Value> {
             let Some(port) = item?.file_name().to_str().and_then(|s| super::name(s).ok()) else {
                 continue;
             };
+            if filter.is_some_and(|p| p != port) {
+                continue;
+            }
             let dir = match safe_dir(root, &port, "incidents", false) {
                 Ok(path) => path,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -301,7 +363,7 @@ pub(super) fn incidents(root: &Path, id: Option<&str>) -> Result<Value> {
                     .filter(|s| ID.is_match(s) && matches(s))
                 {
                     files.insert(stem.to_string(), path);
-                    if files.len() > 50 {
+                    if files.len() > limit {
                         files.pop_first();
                     }
                 }

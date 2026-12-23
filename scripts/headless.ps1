@@ -14,8 +14,8 @@ function Build-SerialDuoHeadless([ValidateSet('cli', 'mcp')][string]$Kind) {
     $features = @()
     if ($Kind -eq 'mcp') { $features = @('--features','headless-gui-subsystem') }
     $target = 'x86_64-pc-windows-msvc'
-    # Limit call-site expansion in the final binary while keeping ThinLTO and opt-level 3.
-    cargo rustc --locked --release --manifest-path $manifest --target $target --no-default-features @features -- -Cllvm-args=-inline-threshold=20 | Out-Host
+    # Optimize only the headless binaries for size. The desktop keeps its release profile.
+    cargo rustc --locked --release --config profile.release.lto=true --manifest-path $manifest --target $target --no-default-features @features -- -Copt-level=z -Cllvm-args=-inline-threshold=5 | Out-Host
     if ($LASTEXITCODE) { throw "Build failed for $Kind" }
     $exe = Get-Item -LiteralPath "$root\src-tauri\target\$target\release\SerialDuo.exe"
     if ($exe.Length -gt 4000000) { throw "$Kind binary exceeds 4 MB ($($exe.Length) bytes)" }

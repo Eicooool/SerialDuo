@@ -1,420 +1,1145 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
-import { createPortal } from 'react-dom';
-import { save } from '@tauri-apps/plugin-dialog';
-import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import {
-  Copy, Download, Ellipsis, Folder, Link, LockKeyhole, LockKeyholeOpen, Pencil, Pin, PinOff,
-  Plug, Power, RefreshCw, RotateCw, Search, Settings, Unplug, X,
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type FormEvent,
+} from 'react';
+import {
+  Maximize2,
+  Minimize2,
+  Plus,
+  Radio,
+  SplitSquareHorizontal,
+  X,
 } from 'lucide-react';
-import { epoch, exportLog, openLogs, type PortConfig, type Snapshot } from './bridge';
-import { Dialog, EditMenu, Logo, MenuItem, Popup } from './ui/Popup';
-import { Parameters } from './ui/Parameters';
-import PreferencesDialog from './ui/PreferencesDialog';
-import { disconnectReason, orderedPorts, searchTarget } from './ui/ports';
-import { TextContext, textFor, useText } from './ui/i18n';
-import { useTheme } from './ui/theme';
-import { useHub } from './ui/useHub';
-import TerminalPanel from './TerminalPanel';
+import {
+  canWrite,
+  copyText,
+  createDefaultProfile,
+  hasTauriRuntime,
+  saveFileDialog,
+  type CommandPresetItem,
+  type Device,
+  type ExportLogArgs,
+  type PortConfig,
+} from './bridge';
+import { hubStore, runHubAction, useHubStore } from './store/hubStore';
+import { broadcastTargets, layoutStore, portConfigKey, useLayoutStore } from './store/layoutStore';
+import { noticeStore } from './store/noticeStore';
+import { sessionPool, useSessionPoolSnapshot } from './store/sessionPool';
+import { IncidentModal } from './terminal/IncidentModal';
+import { UnifiedTerminal, dispatchTerminalAction } from './terminal/UnifiedTerminal';
+import { ApprovalBanner, type ApprovalShortcut } from './ui/ApprovalBanner';
+import { CommandPalette } from './ui/CommandPalette';
+import { NoticeDrawer, NoticeToasts } from './ui/NoticeDrawer';
+import { Logo } from './ui/Popup';
+import { SelectMenu } from './ui/SelectMenu';
+import { Rail, RailToggle } from './ui/Rail';
+import { SplitView } from './ui/SplitView';
+import { StudioInspector } from './ui/StudioInspector';
+import { WindowControls, WorkspaceHeader, type WorkspaceHeaderTab } from './ui/WorkspaceHeader';
+import { DisconnectDialog, LegacyServiceDialog, StopServiceDialog } from './ui/dialogs/SessionDialogs';
+import type { ExportDraft } from './ui/dialogs/ExportLogDialog';
+import { TextContext, textFor } from './ui/i18n';
+import {
+  disconnectReason,
+  profileMatch,
+  offlinePortsWithLogs,
+  orderedPorts,
+  resolveDeviceProfile,
+} from './ui/ports';
+import { appShortcutPrefix, useShortcuts, type ShortcutAction } from './ui/shortcuts';
+import { applyThemeToDocument, useTheme } from './ui/theme';
 import './app.css';
 
-type PortAction = { port: string; epoch?: string; hwid?: string } &
-  ({ kind: 'menu'; x: number; y: number } | { kind: 'rename' | 'disconnect' | 'manage' });
-type Hub = ReturnType<typeof useHub>;
+const PreferencesDialog = lazy(() => import('./ui/PreferencesDialog'));
+const ProfileManagerDialog = lazy(() => import('./ui/dialogs/ProfileManagerDialog'));
+const DiagnosticsDialog = lazy(() => import('./ui/dialogs/DiagnosticsDialog'));
+const ExportLogDialog = lazy(() => import('./ui/dialogs/ExportLogDialog'));
 
-function Clients({ hub, item, onClose }: { hub: Hub; item: Snapshot; onClose: () => void }) {
-  const t = useText();
-  const [disconnect, setDisconnect] = useState<string>();
-  const target = item.clients.find(c => c.id === disconnect);
-  const clients = [
-    { id: 'gui', label: t('本窗口', 'This window') },
-    ...item.clients.map(c => ({ id: c.id, label: 'Telnet · ' + c.address })),
-    ...(hub.inventory?.mcp_clients ?? []).map(id => ({ id, label: 'MCP · ' + id.replace(/^mcp:/, '') })),
-  ];
-  const owner = clients.find(row => row.id === item.write_lock);
-  const writer = owner?.label ?? item.write_lock;
-  return <Dialog title={item.port + ' · ' + t('连接管理', 'Connections')} onClose={onClose}>
-    <section className="hub-clients">
-      {item.telnet && <div className="endpoint">Telnet　{item.telnet}</div>}
-      <p>{item.write_lock ? t(`仅 ${writer} 可写入。`, `Only ${writer} can write.`)
-        : t('当前共享写入。指定独占后，其他客户端仍可读取。', 'Writes are shared. Granting exclusive access still lets other clients read.')}</p>
-      {clients.map(({ id, label }) => <div key={id}>
-        <span title={label}>{label}</span>
-        {id === item.write_lock
-          ? <button disabled={hub.busy} onClick={() => hub.manage(item, 'unlock_port')}><LockKeyholeOpen size={15} />{t('解除独占', 'Unlock')}</button>
-          : <button disabled={hub.busy || !!item.write_lock} onClick={() => hub.manage(item, 'lock_port', id)}><LockKeyhole size={15} />{t('独占写入', 'Exclusive')}</button>}
-        {item.clients.some(c => c.id === id) &&
-          <button disabled={hub.busy} className="danger" onClick={() => setDisconnect(id)}>{t('断开', 'Disconnect')}</button>}
-      </div>)}
-      {item.write_lock && !owner && <button disabled={hub.busy} onClick={() => hub.manage(item, 'unlock_port')}>{t('解除独占', 'Unlock')}</button>}
-    </section>
-    {target && <Dialog title={t('断开 Telnet', 'Disconnect Telnet')} onClose={() => setDisconnect(undefined)}>
-      <section>{t(`确定断开 ${target.address} 的连接吗？`, `Disconnect ${target.address}?`)}</section>
-      <footer>
-        <button onClick={() => setDisconnect(undefined)}>{t('取消', 'Cancel')}</button>
-        <button className="danger" disabled={hub.busy}
-          onClick={() => { setDisconnect(undefined); void hub.manage(item, 'disconnect_client', target.id); }}>{t('断开', 'Disconnect')}</button>
-      </footer>
-    </Dialog>}
-  </Dialog>;
+interface IncidentDraft {
+  port: string;
+  initialLabel?: string;
+  initialNote?: string;
+}
+
+function makeProfileId(port: string): string {
+  const slug = port.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'port';
+  const suffix = Date.now().toString(36).slice(-5);
+  return `prof_${slug}_${suffix}`.slice(0, 48);
+}
+
+function useRepeatEnabled(port: string) {
+  return useSyncExternalStore(
+    listener => sessionPool.subscribePort(port, listener),
+    () => Boolean(port && sessionPool.peek(port)?.sender.repeatEnabled),
+  );
 }
 
 function App() {
-  const [notice, setNotice] = useState('');
-  const timer = useRef<number>(0);
-  const notify = useCallback((message: string) => {
-    clearTimeout(timer.current);
-    setNotice(message);
-    timer.current = window.setTimeout(() => setNotice(''), 4500);
-  }, []);
-  const hub = useHub(notify);
-  const { inventory, prefs, busy, retrying, persist } = hub;
-  const t = textFor(prefs?.language);
-  const theme = useTheme(prefs?.theme ?? 'system');
-  useLayoutEffect(() => {
-    document.documentElement.lang = prefs?.language ?? 'zh-CN';
-    document.documentElement.dataset.theme = theme;
-  }, [prefs?.language, theme]);
+  const hub = useHubStore();
+  const layout = useLayoutStore();
+  const poolSnap = useSessionPoolSnapshot();
+
+  const t = textFor(hub.settings.language);
+  const resolvedTheme = useTheme(hub.settings.theme);
+
+  const searchRef = useRef<HTMLInputElement>(null);
+  const pickerRef = useRef<HTMLButtonElement>(null);
+  const pickerSearchRef = useRef<HTMLInputElement>(null);
+  const [pickerAnchor, setPickerAnchor] = useState<HTMLButtonElement | null>(null);
+  const [pickerQuery, setPickerQuery] = useState('');
+  const approvalRef = useRef<ApprovalShortcut>(null);
+
   const [query, setQuery] = useState('');
-  const search = useRef<HTMLInputElement>(null);
-  const list = useRef<HTMLDivElement>(null);
-  const [selection, setSelection] = useState('');
+  const { railCollapsed } = layout;
+  useEffect(() => {
+    setPickerAnchor(null);
+  }, [railCollapsed, hub.pendingApprovals[0]?.approval_id]);
   const [drafts, setDrafts] = useState<Record<string, PortConfig>>({});
-  const [overlay, setOverlay] = useState<PortAction | 'settings'>();
-  const [serviceAnchor, setServiceAnchor] = useState<HTMLButtonElement>();
-  const [editor, setEditor] = useState<{ editor: HTMLInputElement | HTMLTextAreaElement; x: number; y: number }>();
-  const [alias, setAlias] = useState('');
-  const [historyRequest, setHistoryRequest] = useState(0);
-  const devices = new Map(inventory?.available.map(device => [device.port, device]));
-  const opened = new Map(inventory?.open.map(item => [item.port, item]));
-  const online = !!inventory;
-  const ordered = orderedPorts([...devices.keys(), ...opened.keys(), ...retrying], prefs);
-  const portLabel = t('通信端口', 'Serial port');
-  const states = {
-    connected: t('已连接', 'Online'), retrying: t('重连中', 'Retrying'), disconnected: t('已断开', 'Dropped'),
-    idle: t('未连接', 'Idle'), offline: t('离线', 'Offline'), unknown: t('未知', 'Unknown'),
-  };
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [disconnect, setDisconnect] = useState<{ port: string; epoch: string; closeTab: boolean } | null>(null);
+  const [exportDraft, setExportDraft] = useState<ExportDraft | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const [incidentDraft, setIncidentDraft] = useState<IncidentDraft | null>(null);
+  const [stopServiceConfirm, setStopServiceConfirm] = useState(false);
+  const [legacyDismissed, setLegacyDismissed] = useState(false);
+  const [permissionOpenSignal, setPermissionOpenSignal] = useState(0);
+  const legacyOpen = hub.serviceError?.details?.open;
+  const legacyPorts = Array.isArray(legacyOpen) && legacyOpen.every(p => typeof p?.port === 'string' && p.port)
+    ? legacyOpen.map(p => p.port).join(', ') : null;
 
-  function desc(name: string) {
-    const text = devices.get(name)?.description ?? '';
-    const suffix = ' (' + name + ')';
-    const description = text.endsWith(suffix) ? text.slice(0, -suffix.length) : text;
-    return description === '通信端口' ? portLabel : description;
-  }
-  function status(name: string) {
-    if (opened.get(name)?.connected) return 'connected';
-    if (retrying.includes(name)) return 'retrying';
-    if (opened.has(name)) return 'disconnected';
-    if (devices.has(name)) return 'idle';
-    return online ? 'offline' : 'unknown';
-  }
-  const visible = ordered.filter(name => [name, prefs?.aliases[name], desc(name), devices.get(name)?.hwid]
-    .join(' ').toLowerCase().includes(query.trim().toLowerCase()));
-  const port = ordered.includes(selection) ? selection : ordered.find(name => opened.get(name)?.connected) ?? ordered[0] ?? '';
-  const candidate = searchTarget(visible, query, port);
-
-  function target(name: string) {
-    return { port: name, epoch: epoch(opened.get(name)), hwid: devices.get(name)?.hwid };
-  }
-  const pending = overlay === 'settings' ? undefined : overlay;
-  const stale = pending && (!ordered.includes(pending.port) || epoch(opened.get(pending.port)) !== pending.epoch
-    || devices.get(pending.port)?.hwid !== pending.hwid);
-  const modal = stale ? undefined : pending;
-  const menu = modal?.kind === 'menu' ? modal : undefined;
-
+  // Initialize HubStore once
   useEffect(() => {
-    if (online && port) setSelection(port);
-    list.current?.querySelector<HTMLElement>('[aria-selected=true]')?.scrollIntoView({ block: 'nearest' });
-  }, [port, online]);
+    void hubStore.init();
+    return () => {
+      hubStore.dispose();
+    };
+  }, []);
 
+  // Apply theme & document lang
+  useLayoutEffect(() => {
+    applyThemeToDocument(resolvedTheme);
+    document.documentElement.lang = hub.settings.language;
+  }, [resolvedTheme, hub.settings.language]);
+
+  // Reset legacy dialog dismissal if legacy service comes back
   useEffect(() => {
-    if (stale) setOverlay(undefined);
-  }, [stale]);
+    if (!hub.legacyServiceDetected) setLegacyDismissed(false);
+  }, [hub.legacyServiceDetected]);
 
-  function rename(name: string) {
-    if (name) {
-      setAlias(prefs?.aliases[name] ?? '');
-      setOverlay({ kind: 'rename', ...target(name) });
+  const devicesMap = useMemo(
+    () => new Map<string, Device>(hub.devices.map(d => [d.port, d])),
+    [hub.devices],
+  );
+
+  // Compute single `pinned` list + offline ports with logs [R-02]
+  const { ordered, pinnedSet, offlineList } = useMemo(() => {
+    const profileList = [...hub.profiles.values()];
+    const profileToActivePort = new Map<string, string>();
+    for (const dev of hub.devices) {
+      const matched = resolveDeviceProfile(dev.port, dev.hwid, profileList, dev.usb_location);
+      if (matched) profileToActivePort.set(matched.id, dev.port);
     }
-  }
-  function refresh() {
-    if (online) void hub.scan();
-    else void hub.service('start');
-  }
+
+    const pinnedList: string[] = [];
+    const loggedCandidates = new Set<string>();
+
+    for (const prof of profileList) {
+      const resolvedPort =
+        profileToActivePort.get(prof.id) ?? prof.last_seen_port ?? prof.match.port_fallback ?? '';
+      if (resolvedPort) {
+        loggedCandidates.add(resolvedPort);
+        if (prof.pinned) pinnedList.push(resolvedPort);
+      }
+    }
+    for (const p of poolSnap.ports) {
+      if (p && p !== '__empty__') loggedCandidates.add(p);
+    }
+
+    const offline = offlinePortsWithLogs(
+      hub.devices,
+      hub.openPorts.values(),
+      loggedCandidates,
+      pinnedList,
+    );
+
+    const activeNames = [...hub.devices.map(d => d.port), ...hub.openPorts.keys()];
+    const allOrdered = orderedPorts(activeNames, {
+      pinned: pinnedList,
+      offlineWithLogs: offline,
+      showOfflineWithLogs: layout.showOfflineWithLogs,
+    });
+
+    return {
+      ordered: allOrdered,
+      pinnedSet: new Set(pinnedList),
+      offlineList: offline,
+    };
+  }, [hub.devices, hub.openPorts, hub.profiles, poolSnap.ports, layout.showOfflineWithLogs]);
+
+  const isSplit = layout.panes.length > 1 && layout.panes[1] !== undefined;
+  const pane0 = layout.panes[0] || '';
+  const pane1 = isSplit ? (layout.panes[1] ?? '') : '';
+  const repeating0 = useRepeatEnabled(isSplit ? pane0 : '');
+  const repeating1 = useRepeatEnabled(pane1);
+  const activePort = layout.panes[layout.activePane] || pane0 || pane1;
+
+  // After the last tab is closed, inventory refreshes must leave the workspace empty.
+  const initialSelectionDone = useRef(false);
   useEffect(() => {
-    function shortcut(e: globalThis.KeyboardEvent) {
-      if (e.isComposing || document.querySelector('dialog[open]')) return;
-      if (menu && e.key === 'F2') rename(menu.port);
-      else if (document.querySelector('.hub-popup')) return;
-      else if (e.ctrlKey && e.key.toLowerCase() === 'k') {
-        search.current?.focus();
-        search.current?.select();
-      } else if (e.ctrlKey && e.key === ',') setOverlay('settings');
-      else if (e.key === 'F5') refresh();
-      else if (e.key === 'F2') {
-        const field = e.target;
-        if (field instanceof HTMLButtonElement && list.current?.contains(field)) rename(field.value);
-        else rename(field === search.current ? candidate : port);
-      } else return;
-      e.preventDefault();
-      e.stopPropagation();
-    }
-    window.addEventListener('keydown', shortcut, true);
-    return () => window.removeEventListener('keydown', shortcut, true);
-  });
+    if (initialSelectionDone.current || !ordered.length) return;
+    initialSelectionDone.current = true;
+    if (isSplit || pane0) return;
+    const preferred = ordered.find(p => hub.openPorts.get(p)?.connected) ?? ordered[0];
+    layoutStore.setPanePort(0, preferred);
+  }, [ordered, pane0, isSplit, hub.openPorts]);
 
-  if (!prefs) return <div className="hub-loading">
-    <Logo />{hub.error || 'SerialDuo'}
-    {hub.error && <button onClick={() => location.reload()}>重试 / Retry</button>}
-  </div>;
+  // Clear unread error dots for visible ports
+  useEffect(() => {
+    for (const port of layoutStore.visiblePorts()) sessionPool.clearUnread(port);
+  }, [layout.panes, layout.paneMaximized]);
 
-  const controls = (name: string) => {
-    const item = opened.get(name);
-    const device = devices.get(name);
-    const retry = retrying.includes(name);
-    const endpoint = item?.connected ? item.telnet : null;
-    const base = prefs.configs[name] ?? prefs.defaults;
-    const config = item?.config ?? drafts[name] ?? { ...base, baudrate: prefs.baud[name] ?? base.baudrate };
-    const canConnect = !!device && !item && !retry && !busy;
-    const action = retry ? t('取消重连', 'Cancel retry') : item ? t('断开连接', 'Disconnect') : t('连接串口', 'Connect');
-    const disabled = busy || (!device && !item && !retry);
-    function toggle() {
-      if (disabled) return;
-      if (retry) hub.cancelRetry(name);
-      else if (item) setOverlay({ kind: 'disconnect', ...target(name) });
-      else if (device) void hub.connect(device, config);
+  const canBroadcast = !layout.paneMaximized && hub.serviceOnline && broadcastTargets(layout.panes, hub.openPorts).length === 2;
+  useEffect(() => {
+    if (layout.broadcast && !canBroadcast) {
+      layoutStore.setBroadcast(false);
     }
-    function copy() {
-      if (endpoint) writeText(endpoint).then(() => notify(t(`已复制 ${name} 的 Telnet 地址`, `Copied the Telnet address for ${name}.`))).catch(failed);
-    }
-    return { item, retry, endpoint, config, canConnect, action, disabled, toggle, copy };
-  };
-  const { item, retry, endpoint, config, canConnect, action, disabled, toggle, copy } = controls(port);
-  const context = menu && controls(menu.port);
-  const pinned = menu && prefs.top.includes(menu.port);
-  const modalItem = modal && opened.get(modal.port);
-  const blocked = modalItem && disconnectReason(modalItem, t);
+  }, [layout.broadcast, canBroadcast]);
 
-  function close() { setOverlay(undefined); }
-  function failed(reason: unknown) { notify(String(reason)); }
-  function preference(port: string, key: 'pins' | 'top') {
-    persist(p => ({ ...p, [key]: p[key].includes(port) ? p[key].filter(n => n !== port) : [port, ...p[key]] })).catch(failed);
+  const activeDevice = activePort ? devicesMap.get(activePort) : undefined;
+  const activeSnapshot = activePort ? hub.openPorts.get(activePort) : undefined;
+  const activeProfile = activePort
+    ? resolveDeviceProfile(activePort, activeDevice?.hwid, hub.profiles.values(), activeDevice?.usb_location)
+    : null;
+  const activeLabel =
+    activeProfile?.alias ||
+    activeSnapshot?.profile_alias ||
+    activeDevice?.profile?.alias ||
+    activePort;
+
+  // The daemon can be a compatible version different from the desktop binary.
+  const [appVersion, setAppVersion] = useState('');
+  useEffect(() => {
+    if (hasTauriRuntime()) {
+      void import('@tauri-apps/api/app').then(app => app.getVersion()).then(setAppVersion);
+    }
+  }, []);
+  useEffect(() => {
+    const version = appVersion || hub.version;
+    const nextTitle = `SerialDuo v${version}${activeLabel ? ` — ${activeLabel}` : ''}`;
+    document.title = nextTitle;
+    if (hasTauriRuntime()) {
+      void import('@tauri-apps/api/window')
+        .then(mod => mod.getCurrentWindow().setTitle(nextTitle))
+        .catch(() => {});
+    }
+  }, [appVersion, hub.version, activeLabel]);
+
+  const resolvePortConfig = useCallback(
+    (port: string): PortConfig => {
+      const snap = hub.openPorts.get(port);
+      if (snap) return snap.config;
+      const dev = devicesMap.get(port);
+      const key = portConfigKey(port, dev?.hwid);
+      if (drafts[key]) return drafts[key];
+      const prof = resolveDeviceProfile(port, dev?.hwid, hub.profiles.values(), dev?.usb_location);
+      return layoutStore.withSavedBaudrate(key, prof?.serial ?? hub.settings.defaults);
+    },
+    [hub.openPorts, drafts, devicesMap, hub.profiles, hub.settings.defaults],
+  );
+
+  const handleSelectPort = useCallback((port: string, pane = layoutStore.getSnapshot().activePane) => {
+    layoutStore.setPanePort(pane, port);
+    if (port) sessionPool.clearUnread(port);
+  }, []);
+
+  const handleConnectPort = useCallback(
+    async (port: string) => {
+      const dev = devicesMap.get(port);
+      const { serviceOnline, serviceBusy, portBusy } = hubStore.getSnapshot();
+      if (!dev || !serviceOnline || serviceBusy || portBusy[port]) return;
+      const cfg = resolvePortConfig(port);
+      const prof = resolveDeviceProfile(port, dev.hwid, hub.profiles.values(), dev.usb_location);
+      try {
+        await hubStore.connectPort(dev, cfg, {
+          ...(prof?.id ? { profile: prof.id } : {}),
+          ...(prof?.permission_policy ? { permission_policy: prof.permission_policy } : {}),
+          ...(prof?.telnet_mode ? { telnet_mode: prof.telnet_mode } : {}),
+          ...(typeof prof?.raw_tcp === 'boolean' ? { raw_tcp: prof.raw_tcp } : {}),
+        });
+        // Clear stale draft upon successful connection [F15]
+        const key = portConfigKey(port, dev.hwid);
+        setDrafts(prev => {
+          if (!(key in prev)) return prev;
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      } catch {
+        // hubStore logs notice
+      }
+    },
+    [devicesMap, resolvePortConfig, hub.profiles],
+  );
+
+  const handleOpenPort = useCallback((port: string, pane?: 0 | 1) => {
+    handleSelectPort(port, pane);
+    // Suspended and physically disconnected sessions require an explicit resume or reconnect.
+    if (port && !hubStore.getSnapshot().openPorts.has(port)) void handleConnectPort(port);
+  }, [handleSelectPort, handleConnectPort]);
+
+  const handleResumePort = useCallback(async (port: string) => {
+    try {
+      await hubStore.resumePort(port, { verify_hwid: true });
+      noticeStore.push({
+        level: 'success',
+        port,
+        title: t(`${port} 已恢复连接`, `${port} resumed`),
+      });
+    } catch {
+      // hubStore logs notice
+    }
+  }, [t]);
+
+  const handleRequestDisconnect = useCallback((port: string, closeTab = false) => {
+    const snap = hubStore.getSnapshot().openPorts.get(port);
+    if (!snap) {
+      if (closeTab) runHubAction(hubStore.closeTab(port));
+      return;
+    }
+    const dropped = !snap.connected && !snap.suspended;
+    if (closeTab && (dropped || layout.skipTabCloseConfirm) && !disconnectReason(snap, t)) {
+      runHubAction(hubStore.closeTab(port));
+      return;
+    }
+    setDisconnect({ port, epoch: snap.epoch, closeTab });
+  }, [layout.skipTabCloseConfirm, t]);
+
+  const openProfileEditor = useCallback((port: string) => {
+    layoutStore.openProfileManager(port || null);
+  }, []);
+
+  const handleTogglePin = useCallback(
+    async (port: string) => {
+      const dev = devicesMap.get(port);
+      const existing =
+        resolveDeviceProfile(port, dev?.hwid, hub.profiles.values(), dev?.usb_location) ??
+        [...hub.profiles.values()].find(
+          p => p.last_seen_port === port || p.match.port_fallback === port,
+        ) ??
+        null;
+
+      if (existing) {
+        await hubStore.upsertProfile({
+          ...existing,
+          pinned: !existing.pinned,
+          last_seen_port: existing.last_seen_port ?? port,
+        });
+        return;
+      }
+
+      const hwid = dev?.hwid?.trim() || null;
+      const created = createDefaultProfile({
+        id: makeProfileId(port),
+        alias: port,
+        pinned: true,
+        last_seen_port: port,
+        serial: { ...resolvePortConfig(port) },
+        match: profileMatch(port, hwid, dev?.usb_location),
+      });
+      await hubStore.upsertProfile(created);
+    },
+    [devicesMap, hub.profiles, resolvePortConfig],
+  );
+
+  const handleToggleSplit = useCallback(() => {
+    if (layoutStore.isSplit()) {
+      layoutStore.closeSplit(layoutStore.getSnapshot().activePane);
+      return;
+    }
+    if (!layoutStore.activePort() && ordered.length) layoutStore.selectPort(ordered[0]);
+    const current = layoutStore.activePort();
+    const second =
+      ordered.find(p => p !== current && hub.openPorts.get(p)?.connected) ??
+      ordered.find(p => p !== current) ??
+      '';
+    layoutStore.openSplit(second);
+  }, [ordered, hub.openPorts]);
+
+  const handleRefresh = useCallback(() => {
+    if (hub.serviceOnline) void hubStore.refresh();
+    else runHubAction(hubStore.serviceAction('start'));
+  }, [hub.serviceOnline]);
+
+  const handleRequestStopService = useCallback(() => {
+    if (hub.openPorts.size > 0) {
+      setStopServiceConfirm(true);
+      return;
+    }
+    runHubAction(hubStore.serviceAction('stop').then(() => {
+      noticeStore.push({
+        level: 'info',
+        title: t('后台服务已停止，桌面窗口保持打开', 'Background service stopped; window stays open'),
+      });
+    }));
+  }, [hub.openPorts.size, t]);
+
+  const handleOpenExport = useCallback(
+    (port: string) => {
+      setExportDraft({
+        port,
+        format: 'log',
+        encoding: hub.settings.encoding,
+        include_timestamps: true,
+        include_tx: true,
+        include_lifecycle: false,
+        strip_ansi: true,
+        boot_id: null,
+        after: '',
+        before_time: '',
+      });
+    },
+    [hub.settings.encoding],
+  );
+
+  const handleSearchHistory = useCallback((port: string) => {
+    layoutStore.selectPort(port);
+    sessionPool.clearUnread(port);
+    window.setTimeout(() => {
+      dispatchTerminalAction(port, 'history');
+    }, 0);
+  }, []);
+
+  const handleFillCommandDraft = useCallback(
+    (cmd: CommandPresetItem) => {
+      sessionPool.fillCommand(activePort, cmd);
+    },
+    [activePort],
+  );
+
+  function expandRail() {
+    layoutStore.setRailCollapsed(false);
   }
-  const encoding = prefs.encoding;
-  async function exportPort(port: string) {
-    const destination = await save({
-      title: t('导出接收日志', 'Export received data'), defaultPath: port + '.log',
-      filters: [{ name: t('日志', 'Log'), extensions: ['log'] }, { name: t('文本', 'Text'), extensions: ['txt'] }],
+
+  // Single-mount context-aware global keyboard shortcut dispatcher [F7 / F13 / Ch 8.5]
+  useShortcuts(
+    () => {
+      const snapHub = hubStore.getSnapshot();
+      const snapLayout = layoutStore.getSnapshot();
+      const port = snapLayout.panes[snapLayout.activePane] ?? snapLayout.panes[0] ?? '';
+      const session = port ? sessionPool.peek(port) : undefined;
+      const activeEl = document.activeElement;
+      const selectionText = typeof window !== 'undefined' ? window.getSelection()?.toString() ?? '' : '';
+
+      return {
+        canFocusTerminal: Boolean(
+          session && (session.view.tuiActive || (session.view.directInput && session.view.surface === 'unified')) &&
+          snapHub.serviceOnline && canWrite(snapHub.openPorts.get(port)),
+        ),
+        scheme: snapHub.settings.shortcut_scheme,
+        approvalActive: snapHub.pendingApprovals.length > 0,
+        hasSelection: selectionText.length > 0,
+        senderOpen: Boolean(session?.sender.open),
+        focusInTerminal: Boolean(
+          activeEl instanceof HTMLElement && activeEl.closest('.term-panel'),
+        ),
+        focusInRail: Boolean(
+          activeEl instanceof HTMLElement && activeEl.closest('.hub-rail'),
+        ),
+      };
+    },
+    handleShortcut,
+  );
+
+  function handleShortcut(action: ShortcutAction) {
+    const snapHub = hubStore.getSnapshot();
+    const snapLayout = layoutStore.getSnapshot();
+    const currentPort = snapLayout.panes[snapLayout.activePane] ?? snapLayout.panes[0] ?? '';
+
+    const view = sessionPool.peek(currentPort)?.view;
+
+    switch (action) {
+      case 'approve_allow':
+      case 'approve_deny':
+        approvalRef.current?.(action);
+        break;
+      case 'focus_terminal':
+        if (currentPort) dispatchTerminalAction(currentPort, 'scrollToBottom');
+        break;
+      case 'find':
+        if (currentPort) dispatchTerminalAction(currentPort, 'find');
+        break;
+      case 'history':
+        if (currentPort && (snapHub.serviceOnline || view?.surface === 'history')) dispatchTerminalAction(currentPort, 'history');
+        break;
+      case 'clear':
+        if (currentPort && view?.surface !== 'history') dispatchTerminalAction(currentPort, 'clear');
+        break;
+      case 'search_ports': {
+        layoutStore.toggleCommandPalette();
+        break;
+      }
+      case 'toggle_direct_input':
+        if (currentPort) dispatchTerminalAction(currentPort, 'toggleDirect');
+        break;
+      case 'toggle_sender':
+        if (currentPort) dispatchTerminalAction(currentPort, 'toggleSender');
+        break;
+      case 'select_all':
+        if (currentPort) dispatchTerminalAction(currentPort, 'selectAll');
+        break;
+      case 'create_incident':
+        if (currentPort && snapHub.serviceOnline) setIncidentDraft({ port: currentPort });
+        break;
+      case 'force_takeover':
+        if (snapHub.serviceOnline && !snapHub.portBusy[currentPort] && snapHub.openPorts.get(currentPort)?.connected) {
+          const snap = snapHub.openPorts.get(currentPort)!;
+          if (snap.active_executions.length > 0) {
+            runHubAction(hubStore.abortExecution(currentPort, undefined, { forceTakeover: true }));
+          } else {
+            runHubAction(hubStore.lockPort(currentPort, { force_takeover: true }));
+          }
+        }
+        break;
+      case 'toggle_split':
+        handleToggleSplit();
+        break;
+      case 'focus_pane_1':
+        if (snapLayout.panes.length > 1) layoutStore.setActivePane(0);
+        break;
+      case 'focus_pane_2':
+        if (snapLayout.panes.length > 1 && snapLayout.panes[1] !== undefined) layoutStore.setActivePane(1);
+        break;
+      case 'toggle_hex':
+        if (currentPort) {
+          sessionPool.updateView(currentPort, prev => ({
+            surface: prev.surface === 'hex' ? 'unified' : 'hex',
+            tuiActive: false,
+          }));
+        }
+        break;
+      case 'toggle_timestamps':
+        if (currentPort && !view?.tuiActive) sessionPool.updateView(currentPort, prev => ({ timestamps: !prev.timestamps }));
+        break;
+      case 'toggle_wrap':
+        if (currentPort && !view?.tuiActive && view?.surface !== 'hex') sessionPool.updateView(currentPort, prev => ({ wrapLines: !prev.wrapLines }));
+        break;
+      case 'toggle_plot':
+        if (currentPort) sessionPool.updateView(currentPort, prev => ({ plotOpen: !prev.plotOpen }));
+        break;
+      case 'open_diagnostics':
+        if (snapHub.serviceOnline) layoutStore.openDiagnostics(currentPort, 'incidents');
+        break;
+      case 'open_profiles':
+        layoutStore.openProfileManager(currentPort || null);
+        break;
+      case 'open_settings':
+        setSettingsOpen(true);
+        break;
+      case 'rename': {
+        const activeEl = document.activeElement;
+        const targetPort =
+          activeEl instanceof HTMLButtonElement && activeEl.closest('.hub-list') && activeEl.value
+            ? activeEl.value
+            : currentPort;
+        if (targetPort) openProfileEditor(targetPort);
+        break;
+      }
+      case 'refresh':
+        handleRefresh();
+        break;
+      case 'copy': {
+        const sel = window.getSelection();
+        const selected = sel?.toString() ?? '';
+        if (selected) {
+          void copyText(selected);
+          sel?.removeAllRanges();
+        }
+        break;
+      }
+      case 'paste':
+      case 'paste_draft':
+        if (currentPort) dispatchTerminalAction(currentPort, action);
+        break;
+      case 'escape':
+        if (snapLayout.noticeDrawerOpen) {
+          layoutStore.setNoticeDrawerOpen(false);
+        } else if (snapLayout.inspectorOpen && snapLayout.inspectorTab === 'commands') {
+          layoutStore.setInspectorOpen(false);
+        } else if (query && document.activeElement === searchRef.current) {
+          setQuery('');
+        }
+        break;
+    }
+  }
+
+  async function submitExport(e: FormEvent) {
+    e.preventDefault();
+    if (!exportDraft || exporting) return;
+    const ext = exportDraft.format;
+    const filterMap: Record<NonNullable<ExportLogArgs['format']>, string> = {
+      log: t('日志文件', 'Log file'),
+      txt: t('纯文本', 'Text file'),
+      jsonl: 'JSON Lines',
+      md: 'Markdown',
+    };
+    const destination = await saveFileDialog({
+      title: t(`导出 ${exportDraft.port} 日志`, `Export ${exportDraft.port} log`),
+      defaultPath: `${exportDraft.port}.${ext}`,
+      filters: [{ name: filterMap[ext], extensions: [ext] }],
     });
     if (!destination) return;
-    await exportLog(port, destination, encoding);
-    notify(port + t(' 日志已导出到 ', ' log exported to ') + destination);
-  }
-  function openMenu(name: string, e: MouseEvent<HTMLButtonElement>) {
-    e.preventDefault();
-    e.currentTarget.focus({ preventScroll: true });
-    const rect = e.currentTarget.getBoundingClientRect();
-    setOverlay({ kind: 'menu', ...target(name), x: e.clientX || rect.right - 8, y: e.clientY || rect.top + 19 });
-  }
-  function clearFilter() {
-    setQuery('');
-    search.current?.focus();
-  }
-  function navigate(e: KeyboardEvent<HTMLDivElement>) {
-    if (!(e.target instanceof HTMLButtonElement)) return;
-    if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
-      const rect = e.target.getBoundingClientRect();
-      e.preventDefault();
-      setOverlay({ kind: 'menu', ...target(e.target.value), x: rect.right - 8, y: rect.top + 19 });
-      return;
-    }
-    if (e.key === 'Escape' && query) {
-      e.preventDefault();
-      clearFilter();
-      return;
-    }
-    const index = visible.indexOf(e.target.value);
-    const positions: Record<string, number> = {
-      ArrowDown: index + 1, ArrowUp: index - 1, Home: 0, End: visible.length - 1,
-      PageDown: index + 7, PageUp: index - 7,
+
+    const toMs = (raw: string) => {
+      if (!raw) return null;
+      const ms = Date.parse(raw);
+      return Number.isNaN(ms) ? null : ms;
     };
-    if (!(e.key in positions)) return;
-    e.preventDefault();
-    const next = Math.max(0, Math.min(positions[e.key], visible.length - 1));
-    if (!query) setSelection(visible[next]);
-    list.current?.querySelectorAll<HTMLButtonElement>('[role=option]')[next]?.focus();
-  }
-  const noCopy = context?.endpoint ? '' : t('串口未连接或未开启 Telnet 转发', 'Port disconnected or Telnet forwarding disabled');
-  const idleTip = hub.idle ? '' : t('请先断开所有串口并取消重连', 'Disconnect all ports and cancel retries first');
-  const noticeDialog = notice && document.querySelector('dialog[open]:last-of-type');
-  const toast = notice && <div className="hub-notice" role="status" onClick={() => setNotice('')}>{notice}</div>;
 
-  return <TextContext value={t}><div className="hub-window" onContextMenuCapture={e => {
-    e.preventDefault();
-    const field = e.target;
-    if ((field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) &&
-        !field.closest('.xterm') && field.selectionStart !== null) {
-      e.stopPropagation();
-      setEditor({ editor: field, x: e.clientX, y: e.clientY });
+    setExporting(true);
+    try {
+      await hubStore.exportLog({
+        port: exportDraft.port,
+        destination,
+        format: exportDraft.format,
+        encoding: exportDraft.encoding,
+        include_timestamps: exportDraft.include_timestamps,
+        include_tx: exportDraft.include_tx,
+        include_lifecycle: exportDraft.include_lifecycle,
+        strip_ansi: exportDraft.strip_ansi,
+        boot_id: exportDraft.boot_id,
+        after: toMs(exportDraft.after),
+        before_time: toMs(exportDraft.before_time),
+      });
+      setExportDraft(null);
+      noticeStore.push({
+        level: 'success',
+        port: exportDraft.port,
+        title: t(`${exportDraft.port} 日志导出完成`, `${exportDraft.port} log exported`),
+        detail: destination,
+      });
+    } catch {
+      // hubStore logs error
+    } finally {
+      setExporting(false);
     }
-  }}>
-    {editor && <EditMenu {...editor} onClose={() => setEditor(undefined)} notify={notify} />}
-    <aside className="hub-rail">
-      <div className="hub-brand"><Logo />SerialDuo</div>
-      <label className="search-box">
-        <Search size={17} />
-        <input placeholder={t('搜索串口... (Ctrl+K)', 'Find port (Ctrl+K)')} aria-label={t('搜索串口', 'Find port')} value={query} ref={search}
-          onChange={e => setQuery(e.currentTarget.value)}
-          onKeyDown={e => {
-            if (e.nativeEvent.isComposing) return;
-            if (e.key === 'Escape') { e.stopPropagation(); clearFilter(); }
-            if (candidate && (e.key === 'Enter' || e.key === 'ArrowDown')) {
-              e.preventDefault();
-              if (e.key === 'Enter') setSelection(candidate);
-              list.current?.querySelectorAll<HTMLButtonElement>('[role=option]')[visible.indexOf(candidate)]?.focus();
-            }
-          }} />
-        {query && <button className="icon-button" aria-label={t('清除筛选', 'Clear filter')} onClick={clearFilter}><X size={15} /></button>}
-      </label>
-      <div className="hub-count">
-        {t('本机串口', 'Local ports')} <span>{ordered.length}</span>
-        <button title={t('刷新串口 (F5)', 'Refresh ports (F5)')} className="icon-button" onClick={refresh} disabled={busy}><RefreshCw size={18} /></button>
-      </div>
-      <div className="hub-list" role="listbox" aria-label={t('本机串口', 'Local ports')} ref={list} onKeyDown={navigate}>
-        {visible.map(name => {
-          const pinned = prefs.top.includes(name);
-          const state = status(name);
-          return <button key={name} value={name} role="option" aria-selected={port === name} tabIndex={name === candidate ? 0 : -1}
-            data-long={name.length > 6} data-menu={menu?.port === name}
-            title={[prefs.aliases[name], desc(name)].filter(Boolean).join(' · ')}
-            onClick={() => setSelection(name)} onContextMenu={e => openMenu(name, e)}>
-            <Unplug size={18} />
-            <b>{name}{pinned && <Pin size={13} />}</b>
-            <span data-state={state}><i />{states[state]}</span>
-            {prefs.aliases[name] && <small>{prefs.aliases[name]}</small>}
-          </button>;
-        })}
-        {!visible.length && query && <p>{t('没有匹配的串口', 'No matching ports')}</p>}
-      </div>
-      <div className="hub-service">
-        <span title={hub.error}><i data-online={online} />{online ? t('后台在线', 'Service online') : busy ? t('正在启动', 'Starting') : t('后台未连接', 'Service offline')}</span>
-        <button className="icon-button" title={t('全局设置 (Ctrl+,)', 'Settings (Ctrl+,)')} onClick={() => setOverlay('settings')}><Settings size={18} /></button>
-        <button className="icon-button" title={t('后台服务', 'Background service')} aria-expanded={!!serviceAnchor}
-          onClick={e => setServiceAnchor(serviceAnchor ? undefined : e.currentTarget)}><Ellipsis size={19} /></button>
-      </div>
-    </aside>
+  }
 
-    <main className="hub-workspace">
-      {port && <header className="hub-header">
-        <div className="hub-title">
-          <div>
-            <div><strong>{port}</strong><span>{portLabel}</span></div>
-            <p title={desc(port)}>{[desc(port), states[status(port)]].filter(Boolean).join(' · ')}</p>
+  const headerTabs = useMemo<WorkspaceHeaderTab[]>(() => {
+    const names = new Set<string>();
+    for (const p of hub.openPorts.keys()) names.add(p);
+    if (pane0) names.add(pane0);
+    if (pane1) names.add(pane1);
+    if (activePort) names.add(activePort);
+    return [...names].map(p => {
+      const snap = hub.openPorts.get(p);
+      const dev = devicesMap.get(p);
+      const prof = resolveDeviceProfile(p, dev?.hwid, hub.profiles.values(), dev?.usb_location);
+      const label = prof?.alias || snap?.profile_alias || dev?.profile?.alias || p;
+      const state: WorkspaceHeaderTab['state'] = snap?.suspended
+        ? 'suspended'
+        : snap?.connected
+          ? 'connected'
+          : snap
+            ? 'disconnected'
+            : dev
+              ? 'idle'
+              : 'offline';
+      return { port: p, label, state };
+    });
+  }, [hub.openPorts, hub.profiles, devicesMap, pane0, pane1, activePort]);
+
+  if (!hub.initialized) {
+    return (
+      <TextContext value={t}>
+        <div className="hub-loading">
+          <div className="sd-loading-bar" data-tauri-drag-region>
+            <WindowControls />
           </div>
-          {item?.connected && <button className="hub-badge" title={t('管理客户端与写入权限', 'Manage clients and write access')}
-            data-locked={!!item.write_lock} onClick={() => setOverlay({ kind: 'manage', ...target(port) })}>
-            {item.write_lock ? <LockKeyhole size={15} /> : <LockKeyholeOpen size={15} />}
-            {item.write_lock ? t('独占写入', 'Exclusive write') : t('共享写入', 'Shared write')}
-            {endpoint && t(` · Telnet ${item.terminal_clients} 客户端`,
-              ` · ${item.terminal_clients} Telnet ${item.terminal_clients === 1 ? 'client' : 'clients'}`)}
-          </button>}
-          <button disabled={disabled} className={'hub-connect' + (item || retry ? ' disconnect' : '')} onClick={toggle}>
-            {item || retry ? <Unplug size={19} /> : <Plug size={19} />}{action}
-          </button>
+          <Logo />
+          <span>SerialDuo</span>
         </div>
-        <div className="hub-params">
-          <Parameters key={port + ':' + epoch(item)} disabled={!canConnect} config={config}
-            onChange={value => setDrafts(old => ({ ...old, [port]: value }))} />
-          {endpoint && <button className="hub-badge" title={t('复制 Telnet 地址 ', 'Copy Telnet address ') + endpoint} onClick={copy}>
-            <Copy size={14} />{endpoint}
-          </button>}
-        </div>
-      </header>}
-      <TerminalPanel port={port} item={item} online={online} busy={busy || retry} config={config} prefs={prefs}
-        state={port ? status(port) : query ? 'noMatch' : ''} notify={notify} historyRequest={historyRequest}
-        onPresets={presets => persist(p => ({ ...p, presets }))} />
-      {noticeDialog ? createPortal(toast, noticeDialog) : toast}
-    </main>
-
-    {menu && context &&
-      <Popup x={menu.x} y={menu.y} onClose={close}>
-        <MenuItem icon={Unplug} disabled={context.disabled} onClick={choose(context.toggle)}>{context.action}</MenuItem>
-        <MenuItem icon={Pencil} shortcut="F2" onClick={choose(() => rename(menu.port))}>{t('重命名', 'Rename')}</MenuItem>
-        <MenuItem icon={pinned ? PinOff : Pin} onClick={choose(() => preference(menu.port, 'top'))}>
-          {pinned ? t('取消置顶', 'Unpin') : t('置顶', 'Pin to top')}
-        </MenuItem>
-        <MenuItem icon={LockKeyhole} disabled={pinned} onClick={choose(() => preference(menu.port, 'pins'))}>
-          {pinned ? t('已随置顶离线保留', 'Kept while pinned') : prefs.pins.includes(menu.port) ? t('取消保留', 'Hide when offline') : t('离线保留', 'Keep when offline')}
-        </MenuItem>
-        <hr />
-        <MenuItem icon={Link} title={noCopy} disabled={!context.endpoint} onClick={choose(context.copy)}>{t('复制 Telnet 地址', 'Copy Telnet address')}</MenuItem>
-        <MenuItem icon={Search} disabled={!online} onClick={choose(() => {
-          setSelection(menu.port);
-          setHistoryRequest(previous => previous + 1);
-        })}>{t('搜索历史', 'Search history')}</MenuItem>
-        <MenuItem icon={Download} onClick={choose(() => exportPort(menu.port).catch(failed))}>{t('导出日志', 'Export log')}</MenuItem>
-      </Popup>}
-
-    {serviceAnchor && <Popup above anchor={serviceAnchor} width={208} onClose={() => setServiceAnchor(undefined)}>
-      <MenuItem icon={RefreshCw} shortcut="F5" disabled={busy} onClick={choose(refresh)}>{t('刷新串口', 'Refresh ports')}</MenuItem>
-      {online
-        ? <MenuItem icon={RotateCw} title={idleTip} disabled={!hub.idle}
-            onClick={choose(() => hub.service('restart'))}>{t('重启后台服务', 'Restart service')}</MenuItem>
-        : <MenuItem icon={Power} disabled={busy} onClick={choose(refresh)}>{t('启动后台', 'Start service')}</MenuItem>}
-      <MenuItem icon={Settings} shortcut="Ctrl+," onClick={choose(() => setOverlay('settings'))}>{t('全局设置', 'Settings')}</MenuItem>
-      <MenuItem icon={Folder} onClick={choose(() => openLogs().catch(failed))}>{t('打开日志目录', 'Open log folder')}</MenuItem>
-      <hr />
-      <MenuItem icon={Power} title={idleTip} danger disabled={!hub.idle} onClick={choose(() => hub.service('stop'))}>{t('停止后台', 'Stop service')}</MenuItem>
-    </Popup>}
-
-    {overlay === 'settings' && <PreferencesDialog prefs={prefs} directory={inventory?.default_log_directory}
-      idle={hub.idle} onClose={close} onSave={async (value, logsChanged) => {
-        await persist(p => ({ ...p, ...value }));
-        close();
-        if (logsChanged && hub.idle) await hub.service('restart');
-        else if (logsChanged) notify(textFor(value.language)('设置已保存。日志目录和容量将在下次启动后台时生效。',
-          'Settings saved. Log folder and capacity changes take effect next time the service starts.'));
-      }} />}
-    {modal?.kind === 'manage' && modalItem?.connected && <Clients item={modalItem} hub={hub} onClose={close} />}
-    {modal?.kind === 'disconnect' && modalItem && <Dialog title={t('断开连接', 'Disconnect')} onClose={close}>
-      <section aria-live="polite">
-        {blocked ? t(`${modal.port} 暂时无法断开。`, `Cannot disconnect ${modal.port}. `) + blocked
-          : t(`停止 ${modal.port} 的采集并关闭 Telnet 入口？`, `Stop capturing ${modal.port} and close its Telnet endpoint?`)}
-      </section>
-      <footer>
-        <button onClick={close}>{t('取消', 'Cancel')}</button>
-        {blocked && modalItem.connected && <button onClick={() => setOverlay({ ...modal, kind: 'manage' })}>{t('连接管理', 'Connections')}</button>}
-        <button className="danger" disabled={busy || !!blocked}
-          onClick={() => { close(); void hub.disconnect(modalItem); }}>{t('断开连接', 'Disconnect')}</button>
-      </footer>
-    </Dialog>}
-    {modal?.kind === 'rename' && <Dialog title={t('重命名', 'Rename')} onClose={close}>
-      <form onSubmit={e => {
-        e.preventDefault();
-        persist(p => {
-          const aliases = { ...p.aliases };
-          if (alias.trim()) aliases[modal.port] = alias.trim();
-          else delete aliases[modal.port];
-          return { ...p, aliases };
-        }).then(close).catch(failed);
-      }}>
-        <section><label>{t(`${modal.port} 的显示名称（留空恢复默认）`, `Display name for ${modal.port} (leave blank to reset)`)}
-          <input data-focus value={alias} onChange={e => setAlias(e.currentTarget.value)} />
-        </label></section>
-        <footer>
-          <button type="button" onClick={close}>{t('取消', 'Cancel')}</button>
-          <button type="submit" className="accent">{t('保存', 'Save')}</button>
-        </footer>
-      </form>
-    </Dialog>}
-  </div></TextContext>;
-
-  function choose(callback: () => void) {
-    return () => {
-      close();
-      setServiceAnchor(undefined);
-      callback();
-    };
+      </TextContext>
+    );
   }
+
+  const disconnectSnap = disconnect ? hub.openPorts.get(disconnect.port) : undefined;
+  const disconnectBlocked = disconnectSnap ? disconnectReason(disconnectSnap, t) : '';
+
+  const panePorts = isSplit ? ['', ...ordered].map(value => {
+    if (!value) return { value, label: t('选择串口…', 'Select port…') };
+    const device = devicesMap.get(value);
+    const profile = resolveDeviceProfile(value, device?.hwid, hub.profiles.values(), device?.usb_location);
+    const alias = profile?.alias || hub.openPorts.get(value)?.profile_alias;
+    return { value, label: alias && alias !== value ? `${value} · ${alias}` : value };
+  }) : [];
+
+  function renderPane(paneIndex: 0 | 1, port: string) {
+    const isActive = layout.activePane === paneIndex;
+    const hidden = layout.paneMaximized && !isActive;
+    const otherPort = paneIndex === 0 ? pane1 : pane0;
+    const otherRepeating = paneIndex === 0 ? repeating1 : repeating0;
+    const maximizeLabel = layout.paneMaximized
+      ? t('恢复双屏', 'Restore split view')
+      : t('最大化此面板', 'Maximize this pane');
+    const MaximizeIcon = layout.paneMaximized ? Minimize2 : Maximize2;
+    const blocked = layout.paneMaximized ? '' : !port
+      ? t('请先选择串口', 'Select a port first')
+      : layout.broadcast
+        ? t('请先关闭广播，再最大化面板', 'Turn off broadcast before maximizing a pane')
+        : otherRepeating
+          ? t(`请先停止 ${otherPort} 的定时发送，再最大化面板`, `Stop repeat on ${otherPort} before maximizing this pane`)
+          : '';
+
+    function toggleMaximize() {
+      if (blocked) {
+        noticeStore.push({ level: 'warn', title: blocked });
+        return;
+      }
+      layoutStore.togglePaneMaximized(paneIndex);
+    }
+
+    const snap = port ? hub.openPorts.get(port) : undefined;
+    const dev = port ? devicesMap.get(port) : undefined;
+    const prof = port ? resolveDeviceProfile(port, dev?.hwid, hub.profiles.values(), dev?.usb_location) : null;
+    const label = prof?.alias || snap?.profile_alias || port || t('未选择串口', 'No port');
+    const state = snap?.suspended
+      ? 'suspended'
+      : snap?.connected
+        ? 'connected'
+        : snap
+          ? 'disconnected'
+          : dev
+            ? 'idle'
+            : 'offline';
+
+    const selector = isSplit && (
+      <div className="hub-pane-bar" title={label}>
+        <span className="pane-index-pill">#{paneIndex + 1}</span>
+        <span className="pane-state-dot" data-state={state} aria-hidden="true" />
+        <SelectMenu
+          className="pane-port-select"
+          aria-label={t(`分屏面板 #${paneIndex + 1} 串口选择`, `Split pane #${paneIndex + 1} port`)}
+          value={port}
+          displayValue={port || undefined}
+          options={panePorts}
+          menuWidth={236}
+          title={label}
+          onChange={name => handleOpenPort(name, paneIndex)}
+        />
+        {port && (
+          <span className="pane-mini-meta">
+            {resolvePortConfig(port).baudrate}
+            {snap ? ` · ${snap.permission_policy === 'exclusive' ? 'EX' : snap.permission_policy === 'read_only' ? 'RO' : snap.permission_policy === 'approve_write' ? 'AP' : 'SH'}` : ''}
+          </span>
+        )}
+      </div>
+    );
+    const actions = isSplit && (
+      <>
+        <button
+          type="button"
+          className="icon-button pane-maximize-btn"
+          aria-label={maximizeLabel}
+          title={blocked || maximizeLabel}
+          disabled={Boolean(blocked)}
+          onClick={toggleMaximize}
+        >
+          <MaximizeIcon size={14} aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          className="icon-button pane-close-btn"
+          aria-label={t('关闭此分屏面板', 'Close this split pane')}
+          title={t('关闭分屏', 'Close split')}
+          onClick={() => layoutStore.closeSplit(paneIndex === 0 ? 1 : 0)}
+        >
+          <X size={14} aria-hidden="true" />
+        </button>
+      </>
+    );
+
+    return (
+      <section
+        key={paneIndex}
+        id={`hub-pane-${paneIndex}`}
+        className="hub-pane"
+        hidden={hidden}
+        inert={hidden}
+        data-active={isActive || undefined}
+        onMouseDown={() => {
+          if (!isActive) layoutStore.setActivePane(paneIndex);
+        }}
+      >
+        {isSplit && !port && (
+          <div className="hub-empty-toolbar">{selector}{actions}</div>
+        )}
+
+        {port ? (
+          <UnifiedTerminal
+            port={port}
+            targetBaudrate={resolvePortConfig(port).baudrate}
+            paneIndex={paneIndex}
+            paneSelector={selector}
+            paneActions={actions}
+            onToggleMaximize={isSplit ? toggleMaximize : undefined}
+            activePane={isActive}
+            onFocusPane={() => layoutStore.setActivePane(paneIndex)}
+            onOpenIncident={(initialLabel, selectedText) =>
+              setIncidentDraft({ port, initialLabel, initialNote: selectedText })
+            }
+            onOpenPermission={() => {
+              layoutStore.setActivePane(paneIndex);
+              setPermissionOpenSignal(n => n + 1);
+            }}
+            onToggleCommandDrawer={() => layoutStore.toggleInspector('commands')}
+            onOpenCommandPalette={() => layoutStore.setCommandPaletteOpen(true)}
+            onRefresh={handleRefresh}
+            onOpenSettings={() => setSettingsOpen(true)}
+            onRequestStopService={handleRequestStopService}
+            onOpenLegacyDialog={() => setLegacyDismissed(false)}
+            onConnect={() => void handleConnectPort(port)}
+            onRequestDisconnect={handleRequestDisconnect}
+          />
+        ) : (
+          <div className="hub-empty-pane">
+            <SplitSquareHorizontal size={32} aria-hidden="true" />
+            <strong>{t('未选择串口', 'No serial port selected')}</strong>
+            <p>
+              {ordered.length > 0
+                ? t('请在左侧串口栏或上方下拉框选择要查看的串口。', 'Pick a port from the sidebar or pane selector above.')
+                : t('当前未检测到可用串口，接入 USB 转串口设备后点击刷新。', 'No ports detected. Connect a serial adapter and refresh.')}
+            </p>
+          </div>
+        )}
+      </section>
+    );
+  }
+
+  const portPicker = (
+    <button
+      type="button"
+      ref={pickerRef}
+      className="sd-icon-btn hub-port-picker"
+      aria-haspopup="dialog"
+      aria-expanded={!!pickerAnchor}
+      aria-label={t('快速添加或切换串口', 'Quick add or switch port')}
+      title={t('快速添加 / 切换串口', 'Quick add / switch port')}
+      onClick={e => {
+        setPickerQuery('');
+        setPickerAnchor(pickerAnchor ? null : e.currentTarget);
+      }}
+    >
+      <Plus size={15} aria-hidden="true" />
+    </button>
+  );
+  const layoutControls = (
+    <div className="hub-layout-controls">
+      <RailToggle collapsed={railCollapsed} onToggle={railCollapsed ? expandRail : () => layoutStore.setRailCollapsed(true)} />
+    </div>
+  );
+
+  const railProps = {
+    orderedPorts: ordered,
+    pinnedSet,
+    offlineCount: offlineList.length,
+    activePort,
+    splitPanes: layout.panes,
+    onSelectPort: handleSelectPort,
+    onOpenPort: handleOpenPort,
+    onConnectPort: handleConnectPort,
+    onRequestDisconnect: handleRequestDisconnect,
+    onResumePort: handleResumePort,
+    onEditProfile: openProfileEditor,
+    onTogglePin: handleTogglePin,
+    onSearchHistory: handleSearchHistory,
+    onOpenExport: handleOpenExport,
+    onRefresh: handleRefresh,
+    onOpenSettings: () => setSettingsOpen(true),
+    onRequestStopService: handleRequestStopService,
+    onOpenLegacyDialog: () => setLegacyDismissed(false),
+  };
+
+  return (
+    <TextContext value={t}>
+      <div className="hub-window">
+        {!railCollapsed && (
+          <Rail {...railProps} searchRef={searchRef} query={query} onQueryChange={setQuery} />
+        )}
+        {pickerAnchor && (
+          <Rail
+            {...railProps}
+            picker={{ anchor: pickerAnchor, onClose: () => setPickerAnchor(null) }}
+            searchRef={pickerSearchRef}
+            query={pickerQuery}
+            onQueryChange={setPickerQuery}
+          />
+        )}
+
+        <main className="hub-workspace">
+          <WorkspaceHeader
+            layoutControls={layoutControls}
+            portPicker={portPicker}
+            port={activePort}
+            tabs={headerTabs}
+            device={activeDevice}
+            snapshot={activeSnapshot}
+            profile={activeProfile}
+            config={activePort ? resolvePortConfig(activePort) : hub.settings.defaults}
+            mcpClients={hub.mcpClients}
+            portBusy={hub.portBusy}
+            serviceOnline={hub.serviceOnline}
+            splitOpen={isSplit}
+            splitDirection={layout.splitDirection}
+            broadcast={layout.broadcast}
+            canBroadcast={canBroadcast}
+            inspectorOpen={layout.inspectorOpen}
+            onSelectTab={handleSelectPort}
+            onCloseTab={port => handleRequestDisconnect(port, true)}
+            onDraftChange={(port, cfg) => {
+              const key = portConfigKey(port, devicesMap.get(port)?.hwid);
+              if (cfg.baudrate !== resolvePortConfig(port).baudrate) {
+                layoutStore.rememberBaudrate(key, cfg.baudrate);
+              }
+              setDrafts(prev => ({ ...prev, [key]: cfg }));
+            }}
+            onConnect={p => void handleConnectPort(p)}
+            onRequestDisconnect={handleRequestDisconnect}
+            onResume={p => void handleResumePort(p)}
+            onToggleSplit={handleToggleSplit}
+            onToggleSplitDirection={() =>
+              layoutStore.setSplitDirection(
+                layout.splitDirection === 'horizontal' ? 'vertical' : 'horizontal',
+              )
+            }
+            onToggleBroadcast={() => layoutStore.toggleBroadcast()}
+            onToggleInspector={() => layoutStore.toggleInspector()}
+            onOpenSettings={() => setSettingsOpen(true)}
+            onEditProfile={openProfileEditor}
+            permissionOpenSignal={permissionOpenSignal}
+          />
+
+          <ApprovalBanner activePort={activePort} ref={approvalRef} />
+
+          {layout.broadcast && canBroadcast && (
+            <div className="hub-broadcast-banner" role="alert">
+              <Radio size={15} aria-hidden="true" />
+              <span>
+                {t(
+                  `发送栏和命令库将向 ${pane0} 和 ${pane1} 广播。键盘直输仅写入当前串口。`,
+                  `Sender and library commands go to both ${pane0} and ${pane1}. Direct input goes to the active port only.`,
+                )}
+              </span>
+              <button
+                type="button"
+                className="broadcast-off-btn"
+                onClick={() => layoutStore.setBroadcast(false)}
+              >
+                {t('关闭广播', 'Disable Broadcast')}
+              </button>
+            </div>
+          )}
+
+          <div className="hub-main-row">
+            <SplitView
+              direction={isSplit ? layout.splitDirection : undefined}
+              maximized={layout.paneMaximized}
+              ratio={layout.splitRatio}
+              onRatioChange={r => layoutStore.setSplitRatio(r)}
+              first={renderPane(0, pane0)}
+              second={isSplit && renderPane(1, pane1)}
+            />
+
+            <StudioInspector
+              port={activePort}
+              open={layout.inspectorOpen}
+              tab={layout.inspectorTab}
+              device={activeDevice}
+              snapshot={activeSnapshot}
+              profile={activeProfile}
+              config={activePort ? resolvePortConfig(activePort) : hub.settings.defaults}
+              onTabChange={next => layoutStore.setInspectorTab(next)}
+              onConnect={p => void handleConnectPort(p)}
+              onRequestDisconnect={handleRequestDisconnect}
+              onResume={p => void handleResumePort(p)}
+              onEditProfile={openProfileEditor}
+              onOpenIncident={p => setIncidentDraft({ port: p })}
+            />
+          </div>
+        </main>
+
+        {layout.commandPaletteOpen && <CommandPalette
+          shortcut={appShortcutPrefix(sessionPool.peek(activePort)?.view, hub.settings.shortcut_scheme)}
+          ports={ordered}
+          devices={hub.devices}
+          commands={hub.commands.filter(cmd => cmd.profile_id === null || cmd.profile_id === activeProfile?.id)}
+          serviceOnline={hub.serviceOnline}
+          onClose={() => layoutStore.setCommandPaletteOpen(false)}
+          onSelectPort={handleOpenPort}
+          onRunCommand={handleFillCommandDraft}
+          onAction={id => {
+            switch (id) {
+              case 'toggle_rail': layoutStore.setRailCollapsed(!railCollapsed); break;
+              case 'toggle_inspector': layoutStore.toggleInspector(); break;
+              case 'toggle_sender':
+              case 'toggle_split':
+              case 'toggle_hex':
+              case 'toggle_timestamps':
+              case 'toggle_wrap':
+              case 'toggle_plot':
+              case 'find':
+              case 'history':
+              case 'clear':
+              case 'refresh': handleShortcut(id); break;
+              case 'incident': handleShortcut('create_incident'); break;
+              case 'diagnostics': handleShortcut('open_diagnostics'); break;
+              case 'profiles': handleShortcut('open_profiles'); break;
+              case 'settings': handleShortcut('open_settings'); break;
+              case 'reload': runHubAction(hubStore.serviceAction('reload')); break;
+              case 'open_logs': runHubAction(hubStore.openLogs()); break;
+              case 'restart_service': runHubAction(hubStore.serviceAction('restart')); break;
+              case 'start_service': runHubAction(hubStore.serviceAction('start')); break;
+              case 'stop_service': handleRequestStopService(); break;
+            }
+          }}
+        />}
+
+        {/* Global Preferences Dialog (lazy) */}
+        {settingsOpen && (
+          <Suspense fallback={null}>
+            <PreferencesDialog
+              settings={{ ...hub.settings, font_size: hub.terminalFontSize }}
+              logging={hub.logging}
+              defaultLogDirectory={hub.defaultLogDirectory || hub.logDirectory}
+              onClose={() => setSettingsOpen(false)}
+              onSave={async (nextSettings, nextLogging) => {
+                await hubStore.saveConfigBundle({ settings: nextSettings, logging: nextLogging });
+                setSettingsOpen(false);
+                noticeStore.push({
+                  level: 'success',
+                  title: textFor(nextSettings.language)(
+                    '设置已保存并热生效',
+                    'Settings saved and applied',
+                  ),
+                });
+              }}
+            />
+          </Suspense>
+        )}
+
+        {/* Full Device Profile Manager Dialog (lazy) */}
+        {layout.profileManagerOpen && (
+          <Suspense fallback={null}>
+            <ProfileManagerDialog
+              initialPort={layout.profileManagerPort}
+              onClose={() => layoutStore.closeProfileManager()}
+            />
+          </Suspense>
+        )}
+
+        {/* Diagnostics Workbench Dialog (Incidents / Captures / Boot Diff, lazy) */}
+        {layout.diagnosticsOpen && (
+          <Suspense fallback={null}>
+            <DiagnosticsDialog
+              port={layout.diagnosticsPort || activePort || ordered[0] || ''}
+              initialTab={layout.diagnosticsTab}
+              availablePorts={[...new Set([...ordered, ...offlineList])]}
+              onClose={() => layoutStore.closeDiagnostics()}
+            />
+          </Suspense>
+        )}
+
+        {/* Force-Disconnect Dialog [R-08] */}
+        {disconnect && disconnectSnap?.epoch === disconnect.epoch && (
+          <DisconnectDialog
+            port={disconnect.port}
+            snapshot={disconnectSnap}
+            blockedReason={disconnectBlocked}
+            busy={Boolean(hub.portBusy[disconnect.port])}
+            closeTab={disconnect.closeTab}
+            onOpenPermissions={() => {
+              setDisconnect(null);
+              if (disconnect.port === activePort) setPermissionOpenSignal(n => n + 1);
+            }}
+            onConfirm={(force, skipConfirmation) => {
+              setDisconnect(null);
+              if (skipConfirmation) layoutStore.skipTabCloseConfirmation();
+              runHubAction(disconnect.closeTab
+                ? hubStore.closeTab(disconnect.port, force)
+                : hubStore.disconnectPort(disconnect.port, { force }));
+            }}
+            onClose={() => setDisconnect(null)}
+          />
+        )}
+
+        {/* Export Log v2 Dialog (lazy) */}
+        {exportDraft && (
+          <Suspense fallback={null}>
+            <ExportLogDialog
+              draft={exportDraft}
+              exporting={exporting}
+              onChange={setExportDraft}
+              onSubmit={e => void submitExport(e)}
+              onClose={() => setExportDraft(null)}
+            />
+          </Suspense>
+        )}
+
+        {/* Incident Modal (supports offline logged ports too) */}
+        {incidentDraft && (
+          <IncidentModal
+            port={incidentDraft.port}
+            initialLabel={incidentDraft.initialLabel}
+            initialNote={incidentDraft.initialNote}
+            onOpenDiagnostics={() => layoutStore.openDiagnostics(incidentDraft.port, 'incidents')}
+            onClose={() => setIncidentDraft(null)}
+          />
+        )}
+
+        {/* Stop Service Confirmation when active ports exist [F9 / BC-08] */}
+        {stopServiceConfirm && (
+          <StopServiceDialog
+            openPortNames={[...hub.openPorts.keys()]}
+            busy={hub.serviceBusy}
+            onConfirm={() => {
+              setStopServiceConfirm(false);
+              runHubAction(hubStore.serviceAction('stop', { force: true }));
+            }}
+            onClose={() => setStopServiceConfirm(false)}
+          />
+        )}
+
+        {/* Legacy IPC v1 daemon upgrade guidance [Ch 3.3] */}
+        {hub.legacyServiceDetected && !legacyDismissed && (
+          <LegacyServiceDialog
+            legacyPorts={legacyPorts}
+            version={appVersion || hub.version}
+            busy={hub.serviceBusy}
+            onAction={() => {
+              if (legacyPorts !== '') {
+                void hubStore.refresh();
+                return;
+              }
+              void hubStore.serviceAction('stop_legacy')
+                .then(() => hubStore.serviceAction('start'))
+                .catch(() => hubStore.refresh());
+            }}
+            onClose={() => setLegacyDismissed(true)}
+          />
+        )}
+
+        <NoticeToasts />
+        <NoticeDrawer />
+      </div>
+    </TextContext>
+  );
 }
 
 export default App;

@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 // RX already lives in the 1 MiB port ring. Keep only TX insertion points for mixed snapshots.
 #[derive(Default)]
@@ -31,8 +31,33 @@ impl Transmit {
     }
 }
 
+#[derive(Default)]
+struct Row {
+    cells: Vec<char>,
+    // Store SGR at column boundaries so escape bytes never consume terminal cells.
+    styles: BTreeMap<usize, String>,
+}
+impl Row {
+    fn truncate(&mut self, x: usize) {
+        self.cells.truncate(x);
+        self.styles.split_off(&(x + 1));
+    }
+    fn text(self) -> String {
+        let mut out = String::with_capacity(self.cells.len());
+        let mut cells = self.cells.into_iter();
+        let mut start = 0;
+        for (x, style) in self.styles {
+            out.extend(cells.by_ref().take(x - start));
+            out.push_str(&style);
+            start = x;
+        }
+        out.extend(cells);
+        out
+    }
+}
+
 pub(super) fn render(input: &str, count: usize, strip: bool) -> (Vec<String>, String) {
-    let mut rows: VecDeque<Vec<char>> = VecDeque::from([Vec::new()]);
+    let mut rows = VecDeque::from([Row::default()]);
     let (mut x, mut y) = (0usize, 0usize);
     let mut iter = input.chars().peekable();
     while let Some(ch) = iter.next() {
@@ -41,7 +66,7 @@ pub(super) fn render(input: &str, count: usize, strip: bool) -> (Vec<String>, St
             '\n' => {
                 x = 0;
                 if y + 1 == rows.len() {
-                    rows.push_back(Vec::new());
+                    rows.push_back(Row::default());
                     if rows.len() > count + 1 {
                         rows.pop_front();
                     } else {
@@ -53,7 +78,7 @@ pub(super) fn render(input: &str, count: usize, strip: bool) -> (Vec<String>, St
             }
             '\x08' | '\x7f' => x = x.saturating_sub(1),
             '\t' => x = (x + 8) & !7,
-            '\x1b' if strip => match iter.next() {
+            '\x1b' => match iter.next() {
                 Some('[') => {
                     let mut params = String::new();
                     for c in iter.by_ref() {
@@ -62,6 +87,13 @@ pub(super) fn render(input: &str, count: usize, strip: bool) -> (Vec<String>, St
                                 params.push(c);
                             }
                             continue;
+                        }
+                        if c == 'm' && !strip {
+                            let style = rows[y].styles.entry(x).or_default();
+                            style.push_str("\x1b[");
+                            style.push_str(&params);
+                            style.push('m');
+                            break;
                         }
                         let mut params = params
                             .split(';')
@@ -78,17 +110,20 @@ pub(super) fn render(input: &str, count: usize, strip: bool) -> (Vec<String>, St
                                 y = n.saturating_sub(1).min(count);
                                 x = params.next().unwrap_or(1).saturating_sub(1);
                                 while rows.len() <= y {
-                                    rows.push_back(Vec::new());
+                                    rows.push_back(Row::default());
                                 }
                             }
                             'K' => match n {
-                                1 => line.iter_mut().take(x + 1).for_each(|c| *c = ' '),
-                                2 => line.clear(),
+                                1 => {
+                                    line.cells.iter_mut().take(x + 1).for_each(|c| *c = ' ');
+                                    line.styles = line.styles.split_off(&(x + 1));
+                                }
+                                2 => *line = Row::default(),
                                 _ => line.truncate(x),
                             },
                             'J' if n >= 2 => {
                                 rows.clear();
-                                rows.push_back(Vec::new());
+                                rows.push_back(Row::default());
                                 x = 0;
                                 y = 0;
                             }
@@ -110,9 +145,9 @@ pub(super) fn render(input: &str, count: usize, strip: bool) -> (Vec<String>, St
                 }
                 _ => (),
             },
-            c if c.is_control() && (strip || c != '\x1b') => (),
+            c if c.is_control() => (),
             c => {
-                let line = &mut rows[y];
+                let line = &mut rows[y].cells;
                 if x < 4096 {
                     if line.len() <= x {
                         line.resize(x + 1, ' ');
@@ -124,8 +159,8 @@ pub(super) fn render(input: &str, count: usize, strip: bool) -> (Vec<String>, St
         }
         x = x.min(4096);
     }
-    let trailing = rows.remove(y).unwrap().into_iter().collect();
-    let lines = rows.into_iter().map(|v| v.into_iter().collect()).collect();
+    let trailing = rows.remove(y).unwrap().text();
+    let lines = rows.into_iter().map(Row::text).collect();
     (lines, trailing)
 }
 
@@ -144,4 +179,19 @@ fn snapshots_keep_prompt_and_apply_overwrites() {
         "new"
     );
     assert_eq!(render("a\x1b[31mb", 2, false).1, "a\x1b[31mb");
+}
+
+#[test]
+fn snapshots_keep_sgr_without_counting_it_as_visible_columns() {
+    let input = "old\x1b[2J\x1b[H\x1b[31mabc\x1b[2GX\x1b[C\x1b[0m!\x1b]0;title\x07\nY\x1b[3GZ";
+    assert_eq!(
+        render(input, 2, false),
+        (vec!["\x1b[31maXc\x1b[0m!".into()], "Y Z".into())
+    );
+    assert_eq!(render(input, 2, true), (vec!["aXc!".into()], "Y Z".into()));
+    assert_eq!(render("ab\x1b[1mcd\rX\x1b[K", 2, false).1, "X");
+    assert_eq!(
+        render("\x1b[1m\x1b[32m#\x1b[m", 2, false).1,
+        "\x1b[1m\x1b[32m#\x1b[m"
+    );
 }

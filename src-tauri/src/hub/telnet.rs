@@ -1,5 +1,5 @@
 use super::{
-    ErrorCode::{PortSuspended, WriteLocked},
+    ErrorCode::{PortDisconnected, PortNotOpen, PortSuspended, ServiceStopping},
     Port, Request,
 };
 use serde_json::json;
@@ -206,7 +206,7 @@ async fn session(
             socket
                 .write_all(format!("\r\n[hub] {e}\r\n").as_bytes())
                 .await?;
-            if e.code != WriteLocked {
+            if matches!(e.code, PortNotOpen | PortDisconnected | ServiceStopping) {
                 break;
             }
         }

@@ -10,12 +10,12 @@ pub(super) struct Suspension {
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Step {
+pub(super) struct Step {
     dtr: Option<bool>,
     rts: Option<bool>,
     hold_ms: u64,
 }
-enum Action {
+pub(super) enum Action {
     Break(u64),
     Control(Vec<Step>, bool),
     Configure(Config),
@@ -100,7 +100,15 @@ impl Port {
         op: &str,
         args: &Value,
     ) -> Result<Value> {
-        let action = match op {
+        let action = self.hardware_action(op, args)?;
+        let writer = self.reserve(req, op, &[], args, None).await?;
+        let result = blocking(move || writer.apply(action)).await;
+        self.changed_state(&self.state.lock());
+        result
+    }
+
+    pub(super) fn hardware_action(&self, op: &str, args: &Value) -> Result<Action> {
+        Ok(match op {
             "send_break" => Action::Break(number(args, "duration_ms", 50, 2000, 250)?),
             "control_lines" => {
                 let (steps, reset) = steps(args)?;
@@ -127,99 +135,122 @@ impl Port {
                 }
                 Action::Configure(cfg)
             }
-        };
-        let (device, _, _, _) = self.reserve(req, op, &[], args).await?;
-        let p = self.clone();
-        let req = req.clone();
-        blocking(move || {
-            let (before, cancel) = {
-                let s = p.state.lock();
-                (s.config.clone(), s.interruption.clone())
-            };
-            let mut cfg = before.clone();
-            let delay = |ms| -> Result<()> {
-                if ms == 0 {
-                    return Ok(());
-                }
-                tokio::runtime::Handle::current().block_on(async {
-                    tokio::select! {
-                        _=tokio::time::sleep(Duration::from_millis(ms))=>Ok(()),
-                        _=req.cancel.cancelled()=>Err(req.cancelled()),
-                        _=cancel.cancelled()=>Err(p.not_connected(&p.state.lock())),
-                    }
-                })
-            };
-            let io_error = |e| ErrorPayload::io(&p.name, e);
-            let result = (|| -> Result<()> {
-                req.check()?;
-                if cancel.is_cancelled() {
-                    return Err(p.not_connected(&p.state.lock()));
-                }
-                match &action {
-                    Action::Break(ms) => {
-                        device.set_break(true).map_err(io_error)?;
-                        let result = delay(*ms);
-                        device.set_break(false).map_err(io_error)?;
-                        result?;
-                    }
-                    Action::Control(steps, _) => {
-                        if cfg.flow_control == "rtscts" && steps.iter().any(|v| v.rts.is_some()) {
-                            return Err(ErrorPayload::invalid("rts", "RTS is owned by hardware flow control"));
-                        }
-                        for step in steps {
-                            if let Err(e) = device.control(step.dtr, step.rts).map_err(io_error).and_then(|_| delay(step.hold_ms)) {
-                                device.control(Some(before.dtr), (before.flow_control != "rtscts").then_some(before.rts)).map_err(io_error)?;
-                                return Err(e);
-                            }
-                            if let Some(v) = step.dtr {
-                                cfg.dtr = v;
-                            }
-                            if let Some(v) = step.rts {
-                                cfg.rts = v;
-                            }
-                        }
-                    }
-                    Action::Configure(next) => {
-                        if let Err(e) = device.configure(next) {
-                            device.configure(&before).map_err(io_error)?;
-                            return Err(io_error(e));
-                        }
-                        cfg = next.clone();
-                    }
-                }
-                Ok(())
-            })();
-            drop(device);
-            let mut s = p.state.lock();
-            s.writing = false;
-            p.writer_idle.notify_all();
-            p.changed.notify_waiters();
-            result?;
-            s.renew(&req.owner);
-            s.config = cfg;
-            let response = match action {
-                Action::Break(ms) => {
-                    p.boot(&mut s, "uart_break");
-                    json!({"port":p.name,"duration_ms":ms,"boot_id":s.boot_id,"cursor_end":p.cursor(s.end)})
-                }
-                Action::Control(_, reset) => {
-                    if reset || before.dtr && !s.config.dtr || before.rts && !s.config.rts {
-                        p.boot(&mut s, "hardware_reset");
-                    }
-                    json!({"port":p.name,"dtr":s.config.dtr,"rts":s.config.rts,"boot_id":s.boot_id,"cursor_end":p.cursor(s.end)})
-                }
-                Action::Configure(_) => {
-                    let data = json!({"port":p.name,"previous_config":before,"config":s.config,"connected":s.device.is_some()});
-                    p.record(&mut s, Kind::ConfigChange, &[], &req.owner, Some(data.clone()));
-                    data
-                }
-            };
-            p.changed_state(&s);
-            Ok(response)
         })
-        .await
     }
 
+    fn can_suspend(&self, s: &State, force: bool) -> Result<()> {
+        if !force {
+            let mut blockers = Vec::new();
+            if s.writing || !s.queue.is_empty() {
+                blockers.push("write_queue");
+            }
+            if !s.executing.is_empty() {
+                blockers.push("execute");
+            }
+            if !blockers.is_empty() {
+                return Err(PortBusy.error(
+                    "Port has pending operations",
+                    json!({"port":self.name,"blockers":blockers}),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Action {
+    pub(super) fn validate(&self, cfg: &Config) -> Result<()> {
+        if cfg.flow_control == "rtscts"
+            && matches!(self, Self::Control(steps, _) if steps.iter().any(|v| v.rts.is_some()))
+        {
+            return Err(ErrorPayload::invalid(
+                "rts",
+                "RTS is owned by hardware flow control",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl sequence::Writer {
+    pub(super) fn apply(&self, action: Action) -> Result<Value> {
+        let p = self.port();
+        let req = &self.req;
+        let device = &self.device;
+        let before = p.state.lock().config.clone();
+        action.validate(&before)?;
+        let mut cfg = before.clone();
+        let io_error = |e| ErrorPayload::io(&p.name, e);
+        self.check()?;
+        match &action {
+            Action::Break(ms) => {
+                device.set_break(true).map_err(io_error)?;
+                let result = self.pause(*ms);
+                device.set_break(false).map_err(io_error)?;
+                result?;
+            }
+            Action::Control(steps, _) => {
+                for step in steps {
+                    if let Err(e) = device
+                        .control(step.dtr, step.rts)
+                        .map_err(io_error)
+                        .and_then(|_| self.pause(step.hold_ms))
+                    {
+                        device
+                            .control(
+                                Some(before.dtr),
+                                (before.flow_control != "rtscts").then_some(before.rts),
+                            )
+                            .map_err(io_error)?;
+                        return Err(e);
+                    }
+                    if let Some(v) = step.dtr {
+                        cfg.dtr = v;
+                    }
+                    if let Some(v) = step.rts {
+                        cfg.rts = v;
+                    }
+                }
+            }
+            Action::Configure(next) => {
+                if let Err(e) = device.configure(next) {
+                    device.configure(&before).map_err(io_error)?;
+                    return Err(io_error(e));
+                }
+                cfg = next.clone();
+            }
+        }
+        let mut s = p.state.lock();
+        s.renew(&req.owner);
+        s.config = cfg;
+        let response = match action {
+            Action::Break(ms) => {
+                p.boot(&mut s, "uart_break");
+                json!({"port":p.name,"duration_ms":ms,"boot_id":s.boot_id,"cursor_end":p.cursor(s.end)})
+            }
+            Action::Control(_, reset) => {
+                if reset || before.dtr && !s.config.dtr || before.rts && !s.config.rts {
+                    p.boot(&mut s, "hardware_reset");
+                }
+                json!({"port":p.name,"dtr":s.config.dtr,"rts":s.config.rts,"boot_id":s.boot_id,"cursor_end":p.cursor(s.end)})
+            }
+            Action::Configure(_) => {
+                let data = json!({"port":p.name,"previous_config":before,"config":s.config,"connected":s.device.is_some()});
+                p.record(
+                    &mut s,
+                    Kind::ConfigChange,
+                    &[],
+                    &req.owner,
+                    Some(data.clone()),
+                );
+                data
+            }
+        };
+        Ok(response)
+    }
+}
+
+impl Port {
     pub async fn transition(
         self: &Arc<Self>,
         req: &Request,
@@ -249,10 +280,13 @@ impl Port {
             if !suspend && s.suspended.is_none() {
                 return Err("Port is not suspended".into());
             }
-            self.needs_approval(&s, req)
+            if suspend {
+                self.can_suspend(&s, force)?;
+            }
+            self.needs_approval(&s, req, op)
         };
         if approval {
-            self.approve(req, op, reason, 0, None).await?;
+            self.approve(req, op, reason, 0, None, None).await?;
         }
         let reason = reason.to_owned();
         let verify = args["verify_hwid"] != false;
@@ -263,22 +297,11 @@ impl Port {
             let _transition = p.transition.lock();
             let mut s = p.state.lock();
             p.writable(&s, &req, &op)?;
-            if !approval && p.needs_approval(&s, &req) {
+            if !approval && p.needs_approval(&s, &req, &op) {
                 return Err(req.denied(&p.name, &s.policy, &op));
             }
             if suspend {
-                if !force {
-                    let mut blockers = Vec::new();
-                    if s.writing || !s.queue.is_empty() {
-                        blockers.push("write_queue");
-                    }
-                    if !s.executing.is_empty() {
-                        blockers.push("execute");
-                    }
-                    if !blockers.is_empty() {
-                        return Err(PortBusy.error("Port has pending operations", json!({"port":p.name,"blockers":blockers})));
-                    }
-                }
+                p.can_suspend(&s, force)?;
                 let since_ms = now();
                 let expires_at_ms = since_ms + timeout as i64 * 1000;
                 s.suspended = Some(Suspension {
@@ -311,13 +334,18 @@ impl Port {
             }
             let cfg = s.config.clone();
             let expected = s.hwid.clone();
+            let location = s.usb_location.clone();
+            let interface = s.usb_interface.clone();
             drop(s);
-            let actual = inventory()?.into_iter().find(|d| d["port"] == p.name).map(|d| d["hwid"].clone()).unwrap_or_default();
-            if verify && (actual.is_null() || expected != actual) {
+            let info = inventory()?.into_iter().find(|d| d["port"] == p.name).unwrap_or_default();
+            let actual = info["hwid"].clone();
+            let moved = !location.is_null() && location != info["usb_location"]
+                && !config::has_serial(expected.as_str().unwrap_or_default());
+            if verify && (actual.is_null() || expected != actual || moved || interface != info["usb_interface"]) {
                 return Err(HwidMismatch.error("Hardware ID changed", json!({"port":p.name,"expected_hwid":expected,"actual_hwid":actual})));
             }
             req.check()?;
-            let device = device::open(&p.name, &cfg);
+            let device = if verify { device::reopen(&info, &cfg) } else { device::open(&p.name, &cfg) };
             let mut s = p.state.lock();
             s.suspended = None;
             s.interruption = CancellationToken::new();
@@ -330,6 +358,8 @@ impl Port {
                 return Err(e);
             }
             s.hwid = actual.clone();
+            s.usb_location = info["usb_location"].clone();
+            s.usb_interface = info["usb_interface"].clone();
             s.renew(&req.owner);
             s.boot_line.clear();
             s.last_pattern = None;

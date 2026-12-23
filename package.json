@@ -1,12 +1,12 @@
 {
   "name": "serialduo",
-  "version": "2.2.2",
+  "version": "2.3.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 1420 --strictPort",
     "build": "tsc --noEmit && vite build",
-    "test": "node --experimental-strip-types --test src/terminal/*.test.mjs src/ui/*.test.mjs",
+    "test": "node --experimental-strip-types --test src/store/*.test.mjs src/terminal/*.test.mjs src/ui/*.test.mjs",
     "tauri": "tauri",
     "setup": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/portable.ps1 -Setup",
     "cli": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/portable.ps1 -Cli",

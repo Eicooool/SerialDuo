@@ -1,4 +1,4 @@
-param([switch]$Setup, [switch]$Cli)
+param([switch]$Setup, [switch]$Cli, [string]$OutputDirectory)
 
 $ErrorActionPreference = 'Stop'
 if ($Setup -and $Cli) { throw 'Choose either -Setup or -Cli.' }
@@ -32,12 +32,14 @@ try {
         @{bundle=@{resources=$resources}} | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $overlay -Encoding ASCII
         npm.cmd run tauri -- bundle --bundles nsis --no-binary-patching --config $overlay
         if ($LASTEXITCODE) { throw 'NSIS build failed' }
-        return
+        # An explicit output directory requests a portable ZIP of the same build as well.
+        if (-not $OutputDirectory) { return }
     }
 
-    $folder = Join-Path $root "portable\$name"
+    if (-not $OutputDirectory) { $OutputDirectory = Join-Path $root 'portable' }
+    $folder = Join-Path $OutputDirectory $name
     $null = New-Item -ItemType Directory -Force -Path $folder
-    $zip = Join-Path $root "portable\$name-$version-windows-$arch.zip"
+    $zip = Join-Path $OutputDirectory "$name-$version-windows-$arch.zip"
     # The working copy may contain private settings, commands and logs.
     Copy-Item -LiteralPath $binary.FullName -Destination (Join-Path $folder "$name.exe") -Force
     Copy-Item -LiteralPath 'LICENSE' -Destination $folder -Force

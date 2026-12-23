@@ -1,6 +1,7 @@
 mod capture;
 mod device;
 mod error;
+mod hotplug;
 mod port;
 mod raw_tcp;
 pub mod schema;
@@ -196,7 +197,7 @@ pub struct Hub {
     ports: Mutex<BTreeMap<String, PortSlot>>,
     pub sessions: Arc<Sessions>,
     stopped: AtomicBool,
-    config_edit: tokio::sync::Mutex<()>,
+    config_edit: Arc<tokio::sync::RwLock<()>>,
 }
 impl Hub {
     pub fn new(root: PathBuf, cfg: Shared) -> Self {
@@ -283,8 +284,9 @@ impl Hub {
     }
 
     pub fn tick(&self) {
+        let time = now();
         for port in self.opened() {
-            port.tick();
+            port.tick(time);
         }
     }
 
@@ -321,17 +323,31 @@ impl Hub {
         req: &Request,
         create: impl FnOnce(&str, &Config) -> Result<Arc<dyn Device>> + Send + 'static,
     ) -> Result<Value> {
-        let cfg = self.cfg.read().clone();
-        let hwid = if let Some(current) = self.get(name) {
-            current.hwid()
+        let info = if let Some(current) = self.get(name) {
+            current.identity()
         } else {
             blocking(inventory)
                 .await?
                 .into_iter()
                 .find(|d| d["port"] == name)
-                .map(|d| d["hwid"].clone())
-                .unwrap_or_default()
+                .unwrap_or_else(|| json!({"port":name}))
         };
+        self.open_device(&info, args, req, create, None).await
+    }
+
+    async fn open_device(
+        &self,
+        info: &Value,
+        args: &Value,
+        req: &Request,
+        create: impl FnOnce(&str, &Config) -> Result<Arc<dyn Device>> + Send + 'static,
+        replace: Option<Arc<Port>>,
+    ) -> Result<Value> {
+        let _edit = self.config_edit.read().await;
+        req.check()?;
+        let cfg = self.cfg.read().clone();
+        let name = text(info, "port", None)?;
+        let hwid = info["hwid"].clone();
         if args
             .get("hwid")
             .is_some_and(|expected| !expected.is_string() || expected != &hwid)
@@ -341,7 +357,19 @@ impl Hub {
                 json!({"port":name,"expected_hwid":args["hwid"],"actual_hwid":hwid}),
             ));
         }
-        let detected = config::resolve_profile(cfg.devices(), name, hwid.as_str().unwrap_or(""));
+        let detected = config::resolve_profile(
+            cfg.devices(),
+            name,
+            hwid.as_str().unwrap_or(""),
+            info["usb_location"].as_str(),
+        );
+        if let Some(previous) = &replace {
+            if !detected.is_some_and(|p| {
+                previous.has_profile(&p["id"]) && hotplug::matches(p, &previous.identity(), info)
+            }) {
+                return Err(HwidMismatch.error("Reconnect target changed", json!({"port":name})));
+            }
+        }
         let profile = if let Some(key) = args.get("profile") {
             Some(config::find_profile(
                 cfg.devices(),
@@ -356,7 +384,9 @@ impl Hub {
             .map(|p| &p["serial"])
             .unwrap_or(&cfg.settings["defaults"]);
         let config = Config::parse(args, base)?;
-        let mut options = json!({"profile":profile,"settings":cfg.settings});
+        let mut options = json!({"profile":profile,"settings":cfg.settings,"usb_location":info["usb_location"],
+            "usb_interface":info["usb_interface"],
+            "match_profile":args.get("profile").is_none() && args["apply_profile"] != false});
         let properties = &config::PROFILE_SCHEMA["properties"]["profiles"]["items"]["properties"];
         for key in [
             "permission_policy",
@@ -382,8 +412,22 @@ impl Hub {
         if req.owner != "gui" && policy != "shared" && options["permission_policy"] != policy {
             return Err(req.denied(name, policy, "open_port"));
         }
-        if req.owner != "gui" && args.get("raw_tcp_http_guard").is_some() {
-            return Err(req.denied(name, policy, "open_port"));
+        if req.owner != "gui" {
+            let allowed = detected.unwrap_or(&Value::Null);
+            let telnet_level = |v: &Value| match v.as_str() {
+                Some("disabled") => 0,
+                Some("read_only") => 1,
+                _ => 2,
+            };
+            if args.get("raw_tcp_http_guard").is_some()
+                || options["raw_tcp"] == true
+                    && (allowed["raw_tcp"] != true
+                        || options["raw_tcp_http_guard"] == false
+                            && allowed["raw_tcp_http_guard"] != false)
+                || telnet_level(&options["telnet_mode"]) > telnet_level(&allowed["telnet_mode"])
+            {
+                return Err(req.denied(name, policy, "open_port"));
+            }
         }
 
         let notify = loop {
@@ -391,6 +435,18 @@ impl Hub {
                 let mut ports = self.ports.lock();
                 if self.stopped.load(Ordering::Acquire) {
                     return Err(ServiceStopping.error("Service is stopping", json!({})));
+                }
+                if let Some(old) = &replace {
+                    if !matches!(ports.get(&old.name), Some(PortSlot::Open(p)) if Arc::ptr_eq(p, old))
+                        || (name != old.name && ports.contains_key(name))
+                    {
+                        return Err(PortBusy.error("Session changed", json!({"port":name})));
+                    }
+                    // Reserve both names across re-enumeration, including COM number changes.
+                    let n = Arc::new(Notify::new());
+                    ports.insert(old.name.clone(), PortSlot::Closing(n.clone()));
+                    ports.insert(name.into(), PortSlot::Opening(n.clone()));
+                    break n;
                 }
                 match ports.get(name) {
                     Some(PortSlot::Open(port)) => {
@@ -427,14 +483,24 @@ impl Hub {
         let sessions = self.sessions.clone();
         let logs = self.logs();
         let token = req.clone();
+        let previous = replace.clone();
         let opened = blocking(move || {
             token.check()?;
             let device = create(&port_name, &config)?;
+            if let Some(old) = previous {
+                old.close(None)?;
+            }
             Port::start(port_name, config, device, logs, sessions, options, hwid)
         })
         .await;
         let mut ports = self.ports.lock();
         ports.remove(name);
+        if let Some(old) = replace {
+            ports.remove(&old.name);
+            if opened.is_err() && !self.stopped.load(Ordering::Acquire) {
+                ports.insert(old.name.clone(), PortSlot::Open(old));
+            }
+        }
         notify.notify_waiters();
         let port = opened?;
         if self.stopped.load(Ordering::Acquire) || req.cancel.is_cancelled() {
@@ -452,7 +518,9 @@ impl Hub {
             let root = self.root.clone();
             let name = name.to_owned();
             let config = self.cfg.clone();
+            let edit = self.config_edit.clone();
             tokio::task::spawn_blocking(move || {
+                let _edit = edit.blocking_write();
                 if let Err(e) = config::remember_port(&root, &id, &name) {
                     eprintln!("Cannot update last_seen_port: {e}");
                     return;
@@ -521,6 +589,9 @@ impl Hub {
                     | "strip_ansi"
                     | "include_base64"
                     | "include_spans"
+                    | "include_line_meta"
+                    | "take_lock"
+                    | "release_lock"
                     | "align_utf8"
                     | "include_tx"
                     | "regex"
@@ -577,7 +648,19 @@ impl Hub {
             } else {
                 None
             };
-            return blocking(move || trigger::incidents(&root, id.as_deref())).await;
+            let filter = if args.get("port").is_some() {
+                Some(name(text(args, "port", None)?)?)
+            } else {
+                None
+            };
+            let limit = number(args, "limit", 1, 200, 50)? as usize;
+            return blocking(move || {
+                trigger::incidents(&root, id.as_deref(), filter.as_deref(), limit)
+            })
+            .await;
+        }
+        if op == "list_commands" {
+            return self.cfg.read().list_commands(args);
         }
         if op == "list_profiles" {
             return Ok(self.cfg.read().profiles.clone());
@@ -585,35 +668,55 @@ impl Hub {
         if op == "get_config_bundle" && req.owner == "gui" {
             return Ok(self.cfg.read().bundle());
         }
-        if op == "reload_config" || op.starts_with("save_") {
+        if matches!(op, "reload_config" | "delete_profile") || op.starts_with("save_") {
             if req.owner != "gui" && !(op == "reload_config" && req.owner.starts_with("cli:")) {
                 return Err(req.denied("", "", op));
             }
-            let _edit = self.config_edit.lock().await;
+            let _edit = self.config_edit.write().await;
             req.check()?;
             let root = self.root.clone();
-            let cfg = if let Some(key) = op.strip_prefix("save_") {
-                let value = args[key].clone();
-                let key = key.to_owned();
-                blocking(move || Ok(config::save_section(&root, &key, value)?)).await?
-            } else {
-                blocking(move || Ok(config::load(&root)?)).await?
-            };
-            let logs = cfg.logs(&self.root);
-            for p in self.opened() {
-                if matches!(op, "reload_config" | "save_logging") {
-                    p.sync(Some(logs.clone())).await?;
-                }
-                if matches!(op, "reload_config" | "save_settings" | "save_profiles") {
-                    p.update_access(&cfg)?;
+            let op_name = op.to_owned();
+            let args = args.clone();
+            let (cfg, reply, pending) =
+                blocking(move || Ok(config::update(&root, &op_name, &args)?)).await?;
+            let previous = self.cfg.read().clone();
+            let ports = self.opened();
+            let mut changes = Vec::new();
+            if op == "reload_config"
+                || previous.settings != cfg.settings
+                || previous.profiles != cfg.profiles
+            {
+                for p in &ports {
+                    changes.push(p.prepare_access(&cfg)?);
                 }
             }
+            let mut switched = 0;
+            let commit = async {
+                if op == "reload_config" || previous.logging != cfg.logging {
+                    for p in &ports {
+                        p.sync(Some(cfg.logs(&self.root))).await?;
+                        switched += 1;
+                    }
+                }
+                blocking(move || Ok(pending.commit()?)).await
+            }
+            .await;
+            if let Err(err) = commit {
+                for p in &ports[..switched] {
+                    if let Err(e) = p.sync(Some(previous.logs(&self.root))).await {
+                        eprintln!("Cannot restore logging for {}: {e}", p.name);
+                    }
+                }
+                return Err(err);
+            }
+            for apply in changes {
+                apply();
+            }
             *self.cfg.write() = Arc::new(cfg);
-            return Ok(if op == "reload_config" {
-                json!({"reloaded":true})
-            } else {
-                json!({"saved":true})
-            });
+            self.sessions
+                .events
+                .emit("service", "", json!({"action":op}));
+            return Ok(reply);
         }
         let name = if let Some(key) = args["port"].as_str().or_else(|| {
             (op == "open_port")
@@ -640,6 +743,21 @@ impl Hub {
             return self.open(&name, args, req, device::open).await;
         }
         let port = self.get(&name);
+        if op == "delete_incident" {
+            if req.owner != "gui" && !req.owner.starts_with("cli:") {
+                return Err(req.denied(&name, "", op));
+            }
+            let id = text(args, "incident_id", None)?.to_owned();
+            let root = self.logs().root;
+            return blocking(move || trigger::delete_incident(&root, &name, &id)).await;
+        }
+        if op == "create_incident_bundle" && port.is_none() && args.get("expected_epoch").is_none()
+        {
+            let meta = trigger::marker(args)?;
+            let cfg = self.cfg.read().clone();
+            let root = cfg.logs(&self.root).root;
+            return blocking(move || trigger::offline_bundle(&root, &name, &cfg, meta)).await;
+        }
         if matches!(
             op,
             "read_capture"
@@ -679,21 +797,24 @@ impl Hub {
             if op == "export_log" && req.owner.starts_with("mcp:") {
                 return Err(req.denied(&name, "", op));
             }
-            if let Some(p) = port {
+            if let Some(p) = &port {
                 p.sync(None).await?;
             }
             let root = self.logs().root;
             let mut params = args.clone();
             params["port"] = json!(name);
             let search = op == "search_history";
-            return blocking(move || {
+            let work = blocking(move || {
                 if search {
                     journal::search(&root, &params)
                 } else {
                     journal::export_log(&root, &params)
                 }
-            })
-            .await;
+            });
+            return match port {
+                Some(p) if search => p.observe_read(req, op, work).await,
+                _ => work.await,
+            };
         }
         let port =
             port.ok_or_else(|| PortNotOpen.error("Port is not open", json!({"port":name})))?;
@@ -705,12 +826,20 @@ impl Hub {
         match op {
             "close_port" => self.close(port, req, args["force"] == true).await,
             "port_status" => Ok(port.snapshot()),
-            "add_marker" | "create_incident_bundle" => port.marker(req, op, args).await,
+            "report_activity" => port.report_activity(req, args),
+            "add_marker" | "create_incident_bundle" | "annotate_log" | "report_finding" => {
+                port.marker(req, op, args).await
+            }
             "get_screen_snapshot" => port.screen(args).await,
+            "get_plot_stats" => Ok(port.plot_stats()),
             "set_permission_policy" => port.set_policy(req, args),
             "cancel_execution" => port.cancel_execution(req, args),
-            "read_output" => port.read_output(req, args).await,
+            "read_output" => {
+                port.observe_read(req, op, port.read_output(req, args))
+                    .await
+            }
             "send" | "send_bytes" | "execute" => port.send(req, op, args).await,
+            "run_sequence" => port.run_sequence(req, args).await,
             "wait_for" => port.execute(req, args, None).await,
             "control_lines" | "reconfigure_port" => port.hardware(req, op, args).await,
             "suspend_port" | "resume_port" => port.transition(req, op, args).await,

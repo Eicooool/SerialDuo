@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, rmSync, copyFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -25,13 +26,29 @@ export function build(...features) {
   return resolve('src-tauri/target', target, 'debug', process.platform === 'win32' ? 'SerialDuo.exe' : 'SerialDuo');
 }
 
-export function sandbox(t, binary) {
+export const oldArchive=resolve('build/2.2.2/serialduo-cli-2.2.2-windows-x64.zip');
+
+export function legacySandbox(t, binary) {
+  const box=sandbox(t,binary,true);
+  const old=join(box.app,'cli-v2.exe');
+  assert.equal(createHash('sha256').update(readFileSync(oldArchive)).digest('hex'),'89cb53f829df2cd97cb5c8e678af916c18e850ebdebea540bbc968ccd1c4e44b');
+  execFileSync('powershell.exe',['-NoProfile','-Command',
+    'Add-Type -AssemblyName System.IO.Compression.FileSystem; $zip=[IO.Compression.ZipFile]::OpenRead($env:TEST_ZIP); try { [IO.Compression.ZipFileExtensions]::ExtractToFile($zip.GetEntry("serialduo-cli.exe"),$env:TEST_EXE) } finally { $zip.Dispose() }'],
+    {env:{...box.env,TEST_ZIP:oldArchive,TEST_EXE:old},windowsHide:true});
+  box.run(old,['start']);
+  const hello=JSON.parse(readFileSync(box.endpoint));
+  assert.equal(hello.version,'2.2.2');
+  assert.equal(hello.protocol,1);
+  return box;
+}
+
+export function sandbox(t, binary, legacy = false) {
   const root = mkdtempSync(join(tmpdir(), 'serialduo-v3-'));
   const app = join(root,'app');
   mkdirSync(app);
   const cli = join(app,'serialduo-cli.exe');
   copyFileSync(binary, cli);
-  const home = join(root,'home');
+  const home = legacy ? join(root,'local','SerialDuo') : join(root,'home');
   const env = {...process.env, SERIALDUO_HOME:home, LOCALAPPDATA:join(root,'local')};
   const endpoint = join(home,'runtime/service.json');
   const children = new Set();
@@ -47,7 +64,10 @@ export function sandbox(t, binary) {
   }
   t.after(async()=>{
     for (const proc of children) proc.kill();
-    if (existsSync(endpoint)) command('stop','--force');
+    if (existsSync(endpoint)) {
+      const v1 = legacy && JSON.parse(readFileSync(endpoint)).protocol === 1;
+      command('stop',v1 ? '--legacy' : '--force');
+    }
     rmSync(root,{recursive:true,force:true,maxRetries:20,retryDelay:100});
   });
   return {root,app,cli,home,env,endpoint,run,command,child};

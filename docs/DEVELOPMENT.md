@@ -1,121 +1,110 @@
 # 开发与发布
 
-仓库提供[英文使用说明](../README.md)和[中文使用说明](../README.zh-CN.md)。构建便携版时会将两版合并为一份离线 `README.md`，保留语言切换链接并移除演示动图。本文说明如何在 Windows x64 上运行、验证和打包 SerialDuo。
+[English README](../README.md) · [中文使用说明](../README.zh-CN.md) · [Windows 与 Linux 测试工作流](../.github/workflows/test.yml)
 
 ## 本地开发
 
-安装 Node.js 24、Rust stable MSVC、MSVC C++ 工具链、Windows SDK 和 WebView2 运行时。在仓库根目录打开 PowerShell。
+Windows x64 桌面开发需要 Node.js 24、Rust stable MSVC、MSVC C++ 工具链、Windows SDK 和 WebView2 运行时。在仓库根目录打开 PowerShell。
 
 ```powershell
 npm ci
 npm run tauri dev
 ```
 
-Tauri 会启动 Vite，开发地址为 `127.0.0.1:1420`。如需验证串口、剪贴板或系统对话框，请在 Tauri 窗口操作。单独运行 `npm run dev` 只启动前端服务。
+Tauri 会在 `127.0.0.1:1420` 启动 Vite。只运行 `npm run dev` 可在浏览器使用[模拟后台](../src/bridge.mock.ts)检查终端、审批和历史。验证系统剪贴板、文件对话框、真实 IPC 或设备行为时使用 Tauri 窗口。
 
-从 2.2 起，同一 Windows 账户下的开发版、安装版、便携版和 MCPB 共用一个后台。再次启动桌面程序会唤起已有窗口。调试前先确认已有窗口和采集任务可以结束。后台、日志及日志选项位于 `%LOCALAPPDATA%\SerialDuo`，窗口偏好、串口配置、快捷指令和 WebView2 数据留在程序目录。详见[日志与配置](../README.zh-CN.md#日志与配置)。
+默认数据目录为 `%LOCALAPPDATA%\SerialDuo`。开发版和发布版连接到同一目录时会共享后台。为避免干扰日常会话，可在专用 PowerShell 窗口中先执行 `$env:SERIALDUO_HOME = Join-Path $env:TEMP 'SerialDuo-dev'`，再从该窗口启动需要互通的客户端。单独的数据目录无法隔离对同一个物理串口的占用。
 
-| 修改内容 | 从这里开始 |
+| 修改内容 | 入口 |
 | --- | --- |
-| 窗口布局、串口选择、后台状态与重连 | [App.tsx](../src/App.tsx)、[useHub.ts](../src/ui/useHub.ts)、[reconnect.ts](../src/ui/reconnect.ts) |
-| 终端输出、历史搜索、键盘直输和指令发送 | [TerminalPanel.tsx](../src/TerminalPanel.tsx)、[terminal/](../src/terminal/) |
-| 前端调用与 Tauri 命令、托盘行为 | [bridge.ts](../src/bridge.ts)、[desktop.rs](../src-tauri/src/desktop.rs) |
-| 进程入口、CLI 命令、后台连接与 MCP 工具定义 | [main.rs](../src-tauri/src/main.rs)、[cli.rs](../src-tauri/src/cli.rs)、[service.rs](../src-tauri/src/service.rs)、[mcp.rs](../src-tauri/src/mcp.rs)、[tools.rs](../src-tauri/src/mcp/tools.rs) |
-| 设备、读写、独占、Telnet 与长输出采集 | [hub.rs](../src-tauri/src/hub.rs)、[hub/](../src-tauri/src/hub/) |
-| 配置、日志容量、历史检索与导出 | [config.rs](../src-tauri/src/config.rs)、[journal.rs](../src-tauri/src/journal.rs) |
+| 窗口、连接状态、分屏与会话 | [App.tsx](../src/App.tsx)、[hubStore.ts](../src/store/hubStore.ts)、[sessionPool.ts](../src/store/sessionPool.ts)、[layoutStore.ts](../src/store/layoutStore.ts) |
+| 终端、发送、搜索、快捷键 | [UnifiedTerminal.tsx](../src/terminal/UnifiedTerminal.tsx)、[SenderBar.tsx](../src/terminal/SenderBar.tsx)、[search.worker.ts](../src/terminal/search.worker.ts)、[shortcuts.ts](../src/ui/shortcuts.ts) |
+| Tauri 命令、IPC v2 请求和订阅 | [bridge.ts](../src/bridge.ts)、[desktop.rs](../src-tauri/src/desktop.rs)、[service.rs](../src-tauri/src/service.rs) |
+| 程序入口、CLI、MCP 工具和资源 | [main.rs](../src-tauri/src/main.rs)、[cli.rs](../src-tauri/src/cli.rs)、[mcp.rs](../src-tauri/src/mcp.rs)、[tools.rs](../src-tauri/src/mcp/tools.rs)、[resources.rs](../src-tauri/src/mcp/resources.rs) |
+| 串口、写入权限、硬件控制、Telnet 和 Raw TCP | [hub.rs](../src-tauri/src/hub.rs)、[hub/](../src-tauri/src/hub/)、[port/access.rs](../src-tauri/src/hub/port/access.rs)、[port/hardware.rs](../src-tauri/src/hub/port/hardware.rs) |
+| 配置迁移、设备档案、日志与导出 | [config.rs](../src-tauri/src/config.rs)、[profiles.schema.json](../src-tauri/src/hub/profiles.schema.json)、[journal.rs](../src-tauri/src/journal.rs)、[history.rs](../src-tauri/src/journal/history.rs) |
+| 长输出采集、屏幕快照、触发和现场 | [capture.rs](../src-tauri/src/hub/capture.rs)、[vt.rs](../src-tauri/src/hub/vt.rs)、[trigger.rs](../src-tauri/src/hub/trigger.rs) |
 
-## 纯 CLI 构建
+## 三种 Windows 构型
 
-Windows x64 上只需 Rust stable MSVC、MSVC C++ 工具链和 Windows SDK。以下命令不需要 Node.js、前端资源或 WebView2。
+| 程序 | Rust 选项 | 用途 |
+| --- | --- | --- |
+| `SerialDuo.exe` | 默认 `desktop`，发布加 `custom-protocol` | 桌面窗口、内嵌前端、兼容 CLI 与 MCP 入口 |
+| `serialduo-cli.exe` | `--no-default-features` | 控制台、脚本、stdio MCP |
+| `serialduo-mcp.exe` | `--no-default-features --features headless-gui-subsystem` | Windows GUI 子系统，使用重定向的 stdio，无控制台窗口 |
+
+只构建 CLI 需要 Rust、MSVC 和 Windows SDK。以下命令可在没有 Node.js、前端资源或 WebView2 的环境中执行。
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/portable.ps1 -Cli
 .\portable\serialduo-cli\serialduo-cli.exe --help
-cargo test --locked --release --no-default-features --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml
 ```
 
-默认的 `desktop` feature 启用 Tauri 和窗口，`custom-protocol` 同时启用 `desktop`。CLI 打包脚本（也可用 `npm run cli`）关闭默认 feature，显式指定 Windows x64 目标，把 `src-tauri/target/x86_64-pc-windows-msvc/release/SerialDuo.exe` 复制为 `portable/serialduo-cli/serialduo-cli.exe`。这样不会覆盖 NSIS 和 MCPB 使用的 `target/release/SerialDuo.exe`。分发包 `portable/serialduo-cli-<版本>-windows-x64.zip` 只含程序、双语 README 和许可证。
+[无头构建脚本](../scripts/headless.ps1)使用 `x86_64-pc-windows-msvc` 目标，检查 PE 子系统和文件大小，再将两种产物分别复制到 `build/<版本>/`。两次编译共用目标目录，应依次执行。
 
 ## 验证
 
-安装依赖后，可分别运行以下检查。前端构建会更新 `dist/`，带 `custom-protocol` 的 Rust 构建使用该目录中的资源。
+先生成 `dist/` 再测试内嵌前端。使用仓库提供的工具链时，可在 PowerShell 中执行 `. .\scripts\headless.ps1`，让当前会话找到 `build/toolchain` 下的 Cargo。
 
 ```powershell
+node scripts/check-version.mjs
 npm test
 npm run build
-cargo test --locked --release --features custom-protocol --manifest-path src-tauri/Cargo.toml
+cargo fmt --manifest-path src-tauri/Cargo.toml --check
+cargo clippy --locked --all-targets --manifest-path src-tauri/Cargo.toml -- -D warnings
+cargo test --locked --no-default-features --manifest-path src-tauri/Cargo.toml
+cargo test --locked --manifest-path src-tauri/Cargo.toml
+cargo test --locked --no-default-features --features headless-gui-subsystem --manifest-path src-tauri/Cargo.toml
+cargo test --locked --features custom-protocol --manifest-path src-tauri/Cargo.toml
 ```
 
-- 前端单元测试覆盖日志解码、清屏游标、发送格式、终端跟随、串口排序与筛选、断开限制和重连判断。构建还会执行 TypeScript 类型检查。
-- Rust 测试使用内存串口、回环 Telnet 和临时目录，覆盖读写、独占、采集、配置和历史日志。
-- 打包 CLI 并构建桌面版后，运行 `node --test tests/cli.test.mjs`。[CLI 集成测试](../tests/cli.test.mjs) 使用临时 `LOCALAPPDATA`，验证冷查询、重复启停、两个版本轮流启动和复用后台、磁盘日志翻页、MCP 延迟启动及异常连接。只枚举设备，不打开物理串口。
-- [便携版集成测试](../tests/portable.test.mjs) 需要先运行 `npm run portable`。测试为所有子进程指定同一个临时 `LOCALAPPDATA`，避免连接或停止日常使用的后台。测试将程序复制到两个目录，模拟便携版和 MCPB 并发启动，核对 `instance_id`、工具参数、初始串口状态和共享历史，再检查残留连接文件与后台重启。完整执行顺序见 [Windows 测试工作流](../.github/workflows/test.yml)。
+Linux CI 安装 `libudev-dev` 和 `pkg-config` 后运行无默认 feature 的 Rust 测试。Windows 的串口驱动、WebView2 和 PE 子系统仍需在 Windows 验证。
 
-### 界面与设备检查
+### 集成测试
 
-| 场景 | 操作与预期 |
+先完成下文的 CLI、桌面便携版和 MCPB 打包，再运行以下命令。测试使用独立的临时数据目录。
+
+```powershell
+node --test tests/desktop.test.mjs
+$env:SERIALDUO_DESKTOP_EXE = (Resolve-Path 'portable/SerialDuo/SerialDuo.exe').Path
+node --test tests/cli.test.mjs tests/portable.test.mjs
+```
+
+- [CLI 与 MCP](../tests/cli.test.mjs) 使用 `test-loopback` 的内存串口 `COM65535`，验证迁移、协议、审批、取消、26 个工具、9 类资源、采集和导出。
+- [桌面联调](../tests/desktop.test.mjs) 以内嵌前端、独立应用标识和 WebView2 测试窗口验证 Tauri、IPC v2 及 MCP 会话。运行前设置 `$env:SERIALDUO_BENCHMARK = '1'` 会附加 1.5 Mbps、60 秒的渲染压测。
+- [便携包](../tests/portable.test.mjs) 对照发布程序验证 ZIP 和 MCPB 内容、前端资源、子系统、交替冷启动、共享后台与数据目录优先级。发布程序不能启用 `test-loopback`。
+- 旧版进程升级用例仅在存在 `build/2.2.2/serialduo-cli-2.2.2-windows-x64.zip` 时注册。[测试辅助代码](../tests/support.mjs) 校验旧包身份。缺少该归档时，单独注明没有跑旧版进程互操作。
+
+### 手动检查
+
+| 场景 | 检查要点 |
 | --- | --- |
-| 语言与主题 | 打开全局设置，切换语言和主题，放弃更改应保留原设置。保存后检查主窗口、托盘菜单、标题栏和终端，重开窗口应保留选择。切换 Windows 明暗设置时，仅跟随系统模式应同步变化。切换过程中草稿、暂停和串口连接应保留，TX 不应增加。 |
-| 侧栏与草稿 | 在 A 输入未发送的草稿，筛选 B 或右键 B 后取消。工作区仍为 A，选中行高度不变。显式切到 B 再回 A，展开指令发送，草稿应保留。 |
-| 离线保留 | 仅置顶的串口离线启动时仍可查历史。取消置顶后应恢复原先的手动保留设置。重插后只显示一项。 |
-| 滚动到末尾 | 分别在键盘直输关闭和开启时持续追加多屏内容。点击某行、上翻或定位搜索结果后，画面应停留在原处。连续点击两次“滚动到末尾”仍跟随新输出。 |
-| 键盘直输 | 在可写的模拟串口上确认默认关闭直输。点击顶栏“键盘直输”后，在输出区键入或粘贴应发送到当前串口。切换串口、更换会话或搜索历史后，直输应关闭，TX 不应自行增加。 |
-| 焦点与暂停 | 开启直输后依次按 `Ctrl+F`、`Ctrl+K`、`Esc`，再输入一个字符。字符应留在侧栏，TX 不增加。暂停后在输出区键入或粘贴，TX 不增加。切换串口再切回同一会话，应保留暂停状态。 |
-| 编辑草稿时搜索 | 同时开启“键盘直输”和“指令发送”，在草稿框按 `Ctrl+F`，再按 `Esc` 退出搜索。继续键入的内容应留在草稿框，TX 不增加。 |
-| 搜索与菜单 | 搜索和换行符菜单再次单击应收起。按 `Ctrl+F` 后选择“搜索历史”，也可右键串口选择“搜索历史”。已连接时，按 `Esc`、关闭搜索或点击“返回实时”均应回到实时输出。串口没有活动会话时，`Ctrl+F` 应直接打开历史搜索。 |
-| 日志容量 | 在全局设置中检查默认值 8 MiB。输入空值、小数、0 或 129 时无法保存，1 和 128 均可保存。重启后台后，用 `list_ports` 的 `log_capacity_mib` 核对生效值。 |
-| 历史查询 | 已连接时用 `Ctrl+F` 搜索实时输出，确认没有发起历史查询。切换到历史后立即查询。300 毫秒内返回时不显示“正在查找…”和占位图标。慢查询会显示提示，完成后显示结果。 |
-| 历史翻页 | 用超过 400 条的模拟日志测试空白查询和关键词查询。每页最多 200 条，向上滚动到顶部时自动补入更早的记录，原可见内容位置保持不变。同一时间戳的多行不能重复或漏读。输入只在最早一页出现的关键词，应可直接找到。 |
-| 查询期间切换或清屏 | 在查询结束前返回实时、切换串口或按 `Ctrl+L`。旧请求的结果和定时提示都不能覆盖新界面。实时输出与历史搜索的清屏位置应相互独立，导出仍可读取清屏前保留的接收记录。 |
-| 跨目录启动 | 从不同目录依次启动桌面程序，确认只有一个窗口。分别测试桌面版先启动和 MCPB 先启动两种顺序，核对 `list_ports` 中的串口状态与日志目录，并用 `search_history` 查找窗口收到的记录。 |
-| 版本差异 | 内部协议兼容时应提示版本差异并复用后台。不兼容时应报错，原后台继续运行。确认串口均已关闭，用原版本手动停止后台，再启动新版。 |
-| 多客户端共享 | 在测试设备上连接桌面窗口和本机 Telnet。分配写入独占后，其他客户端应能继续读取，写入应被拒绝，解锁后不补发。 |
-| 真机连接 | 用已确认型号和串口参数的测试设备核实波特率、DTR/RTS、热插拔和自动重连。更换设备前先关闭重连。 |
+| 终端 | 切换语言、主题、串口和分屏后核对草稿与滚动位置。关闭 TX 显示后仍应看到设备的 RX 回显 |
+| 键盘与审批 | 用内存串口检查直输下的 Ctrl+C、粘贴和 Esc。确认拒绝、超时和无人审批时没有字节发出，接管后旧会话不能继续写入 |
+| 历史与日志 | 新配置默认每端口 32 MiB、每段 4 MiB。检查跨启动翻页、切换端口时丢弃过期结果、轮转时并发查询和导出 |
+| 升级 | 旧后台忙时保留会话。验证首次迁移备份、二次启动幂等和旧日志查询。重装不应覆盖用户已保存的设置 |
+| 真机 | 在确认型号、接线、串口参数的测试板上验证高波特率收发、DTR/RTS、BREAK、断线后重连及烧录暂放。分别记录模拟和实机结果 |
 
-记录验证结果时分开说明自动化测试、模拟界面和真机检查。硬件驱动和控制线行为需要实机验证。
+## 打包与发布
 
-## 构建安装包、便携版和 MCPB
-
-打包前核对 [package.json](../package.json)、[Cargo.toml](../src-tauri/Cargo.toml) 和 [tauri.conf.json](../src-tauri/tauri.conf.json) 的版本，检查窗口标题和两个锁文件是否同步。
-
-### 何时发布 MCPB
-
-桌面版和 CLI 都内置 `mcp` 入口。独立的 MCPB、MCP Registry 和 Glama 按需更新。每次发版前，对照上次发布 MCPB 的标签检查累计改动。
-
-- 仅调整界面、CLI 命令或一般性能时，跳过 MCPB 打包和目录更新。保留上次发布的清单版本以及 [server.json](../server.json) 中的版本、下载地址和 SHA-256。
-- 工具名称、说明、参数、返回结构、行为或安装方式变化时，同步发布 MCPB。涉及共享后台、串口读写或日志格式时，验证旧 MCPB 与新后台的兼容性。影响 MCP 的安全问题、数据丢失风险或不兼容变更应及时发布。
-
-### Windows 安装包
-
-运行 `npm run setup` 生成 `src-tauri/target/release/bundle/nsis/SerialDuo_<版本>_x64-setup.exe`。首次打包需要联网下载 NSIS 工具。安装包使用当前用户目录，目标电脑缺少 WebView2 时需要联网下载运行时。打包不会改写便携版目录。
-
-交互安装时分别选择中文和英文，核对欢迎页及新目录首次启动的界面语言。[安装脚本](../src-tauri/installer/hooks.nsh) 仅在设置文件不存在时写入所选语言。在原目录重装时，验证已有的 `config/settings.json` 保持不变。
-
-### 便携版
-
-在新目录首次启动时，Windows 显示语言为简体中文的用户应看到中文，其他用户应看到英语。手动切换语言并保存，重启后应保留选择。
-
-[打包脚本](../scripts/portable.ps1) 会更新 `portable/SerialDuo/` 下的程序、README 和许可证，并重新生成同版本 ZIP。先确认串口任务已结束，停止后台，退出使用该程序的窗口和 MCP 会话。
+先退出使用待替换文件的桌面窗口、控制台和 MCP 进程。若需保留工作目录中的程序，可通过 [portable.ps1](../scripts/portable.ps1) 的 `-OutputDirectory` 指定单独的输出目录。`-Setup` 配合该选项会同时生成同一构建的桌面 ZIP。
 
 ```powershell
+npm run cli
 npm run portable
-node --test tests/portable.test.mjs
+npm run setup
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/mcpb.ps1 -UpdateMetadata
 ```
 
-用 `portable/SerialDuo/SerialDuo.exe` 或根目录的 `SerialDuo.cmd` 启动。需要桌面和开始菜单入口时运行 [shortcut.ps1](../scripts/shortcut.ps1)。
+| 发布文件 | 生成位置与核对内容 |
+| --- | --- |
+| `SerialDuo_<版本>_x64-setup.exe` | `src-tauri/target/release/bundle/nsis/`。检查安装语言、桌面程序、CLI、MCP 和许可证 |
+| `SerialDuo-<版本>-windows-x64.zip` | `portable/`。仅含三份可执行文件、`README.md` 和 `LICENSE` |
+| `serialduo-cli-<版本>-windows-x64.zip` | `portable/`。仅含 `serialduo-cli.exe`、`README.md` 和 `LICENSE` |
+| `serialduo-mcp-win32.mcpb` | `build/<版本>/`。仅含 `server/serialduo-mcp.exe`、`manifest.json` 和 `LICENSE` |
 
-便携版只分发 `portable/SerialDuo-<版本>-windows-x64.zip`。确认压缩包仅含 `SerialDuo.exe`、`README.md` 和 `LICENSE`。程序目录和用户数据目录可能包含配置、命令、后台凭据和串口日志，不可直接打包。
-
-### MCPB
-
-本次需要发布 MCPB 时，将 [MCPB 清单](../packaging/mcpb/manifest.json) 的版本与本次桌面版对齐。完成 `npm run portable` 后，在仓库根目录运行[打包脚本](../scripts/mcpb.ps1)。
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/mcpb.ps1
-```
-
-脚本核对版本，并逐个校验包内的 `manifest.json`、`LICENSE` 和 `server/SerialDuo.exe`。产物位于 `build/<版本>/serialduo-mcp-win32.mcpb`，脚本会输出 SHA-256。
-
-1. 将 `server.json` 的版本、带标签的下载链接和 `fileSha256` 更新为本次发布的值。验证客户端无需选择程序路径，调用 `list_ports` 即可连接后台。退出 MCP 会话后后台可能仍在运行，按[退出与更新](../README.zh-CN.md#退出与更新)手动停止。
-2. 在 GitHub Release 上传同一份 MCPB，核对公开下载的 SHA-256，再运行 `mcp-publisher publish` 并核对 MCP Registry 收录的版本。
-3. 将 Glama 的构建提交切换到该标签对应的提交。使用 `--no-default-features` 构建，核对 `initialize` 的版本和 `tools/list`，再检查工具评分。Linux 构建仅供检查工具定义，实际打开 COM 口需要 Windows。
+1. 同步版本、锁文件、[更新记录](../CHANGELOG.md)、[MCPB 清单](../packaging/mcpb/manifest.json)和 [server.json](../server.json) 的版本与下载标签。打包后再次运行 `node scripts/check-version.mjs` 并检查工作区差异。
+2. 中英文 README 分别引用 [英文演示](serialduo-demo-en.gif)和[中文演示](serialduo-demo.gif)。录制使用模拟会话，在画面里标明演示数据。保留独立一行的 Markdown 图片和随后的空行，打包脚本会合并两份说明、改写语言链接并移除动图引用。
+3. [mcpb.ps1](../scripts/mcpb.ps1) 的 `-UpdateMetadata` 会更新 `server.json` 的 `fileSha256`。`build/<版本>/SHA256SUMS.txt` 只记录 MCPB。若发布四个包的校验和，请在单独的发布目录中按最终文件生成，签名或重新压缩后重新计算。
+4. 仅分发上表文件和校验清单。检查 ZIP 中的离线说明，确认没有附带个人配置、命令、日志、服务凭据或测试截图。发布前区分已完成的自动化验证、真机检查和签名状态。
+5. 发布后核对公开下载的 MCPB 哈希与 `server.json` 一致，再按需更新 MCP Registry 和 Glama。验证客户端能初始化并列出 26 个工具和 9 类资源。

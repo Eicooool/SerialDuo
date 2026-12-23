@@ -1,291 +1,238 @@
 # SerialDuo
 
-**English** · [简体中文](README.zh-CN.md) · [Download for Windows x64](https://github.com/Eicooool/SerialDuo/releases/latest)
+**English** · [简体中文](README.zh-CN.md) · [Windows x64 releases](https://github.com/Eicooool/SerialDuo/releases)
 
 [![CI](https://github.com/Eicooool/SerialDuo/actions/workflows/test.yml/badge.svg)](https://github.com/Eicooool/SerialDuo/actions/workflows/test.yml)
-[![Release](https://img.shields.io/github/v/release/Eicooool/SerialDuo)](https://github.com/Eicooool/SerialDuo/releases/latest)
+[![Release](https://img.shields.io/github/v/release/Eicooool/SerialDuo)](https://github.com/Eicooool/SerialDuo/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey.svg)](#quick-start)
 [![Eicooool/SerialDuo MCP server](https://glama.ai/mcp/servers/Eicooool/SerialDuo/badges/score.svg)](https://glama.ai/mcp/servers/Eicooool/SerialDuo)
 [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/eicooool/serialduo)
 
-**Share one serial port with your AI assistant.**
+**Share a Windows serial port with your terminal, scripts and AI assistant.**
 
-Your board just rebooted. You type `uptime` while your assistant searches the logs for the last `watchdog` event. You both see the board’s reply without disconnecting the terminal or pasting thousands of log lines into chat.
+Keep the serial port open in SerialDuo while Codex reads the same output over MCP. With write approval enabled, you can review each proposed command, approve a single write and check the reply at the same prompt. The CLI and WindTerm can join the session too.
 
-![Simulated COM6 session. A developer sends uptime while an AI assistant finds a watchdog reset in the logs over MCP. Both see the same reply of 8 seconds.](docs/serialduo-demo-en.gif)
+![On COM6, a ping fails. The operator enables write approval and allows one Ethernet check. Codex annotates the missing link. After the cable is reseated, the gateway replies in 0.8 ms.](docs/serialduo-demo-en.gif)
 
-SerialDuo is a **serial terminal for Windows x64** available as an installer or a portable ZIP. Its local service opens the COM port once. The desktop app, Telnet clients such as WindTerm, and AI assistants such as Codex all share that connection. AI assistants connect through the Model Context Protocol (MCP).
+*Simulated session in SerialDuo 2.3.0.* The purple `TX · Codex` row identifies the command sent by the MCP client. Click its annotation beside `Link detected: no` to see the original device reply.
 
-- **Read at your own pace.** Pause or clear your display while your assistant keeps reading. You can both search saved logs after unplugging the board.
-- **Hand off write access without reconnecting.** All sessions can write by default. Give one session exclusive write access and everyone else can still see the replies.
-- **Preview long responses.** With [capture enabled](#capture-long-output), `execute` saves responses over 64 KiB to a local file. On success, your assistant gets the file path and a preview of the beginning and end.
-
-[Quick start](#quick-start) · [Command line](#command-line) · [Codex](#set-up-codex) · [WindTerm](#connect-windterm) · [Terminal guide](#terminal-guide) · [MCP tools](#mcp-tools) · [FAQ](#faq) · [Build from source](#build-from-source)
+[Quick start](#quick-start) · [Codex](#set-up-codex) · [CLI](#command-line) · [WindTerm](#connect-windterm) · [Write access](#write-access) · [Terminal](#terminal-guide) · [MCP tools](#mcp-tools) · [Upgrading](#exit-and-update)
 
 ## Quick start
 
-Run `SerialDuo_<version>_x64-setup.exe` and choose **English** or **中文(简体)**. Setup installs for the current user in `%LOCALAPPDATA%\SerialDuo` by default. A new profile uses the language you chose. Reinstalling in the same folder keeps your saved preferences.
+Download [SerialDuo 2.3.0 for Windows x64](https://github.com/Eicooool/SerialDuo/releases/tag/v2.3.0) or [build from source](#build-from-source). If you use 2.2.x or earlier, read [Exit and update](#exit-and-update) before upgrading.
 
-> The installer is not code-signed yet, so Windows SmartScreen may warn on first run. Choose **More info → Run anyway**.
+| For | 2.3.0 package | Getting started |
+| --- | --- | --- |
+| Everyday desktop use | `SerialDuo_2.3.0_x64-setup.exe` | Install and launch from the Start menu |
+| A desktop and scripts in one folder | `SerialDuo-2.3.0-windows-x64.zip` | Extract and run `SerialDuo.exe`. The CLI and MCP executables are alongside it |
+| Scripts and headless machines | `serialduo-cli-2.3.0-windows-x64.zip` | Extract and run `serialduo-cli.exe --help` |
+| An MCPB host | `serialduo-mcp-win32.mcpb` | Import the bundle in your client. It includes `server/serialduo-mcp.exe` |
 
-For the portable desktop version, extract the ZIP to a writable local folder and make sure the WebView2 Runtime is installed. On first launch, SerialDuo uses Simplified Chinese if that is your Windows display language. Otherwise it uses English. It saves this choice in the portable folder.
+The desktop needs the WebView2 Runtime. The standalone CLI and MCP server run without it. Portable and installed copies share user data by default. See [Logs and settings](#logs-and-settings) to keep data beside the executable.
 
-For command-line or MCP use, download `serialduo-cli-<version>-windows-x64.zip` from [Releases](https://github.com/Eicooool/SerialDuo/releases) or [build the standalone CLI](#build-from-source). Extract the ZIP and run `serialduo-cli.exe --help`. It runs without the desktop app or WebView2.
+### Open a port and share it
 
-### Connect your board
+1. **Identify the board.** Click **+** beside the tabs. Selecting an idle port connects immediately. To check settings first, expand the left sidebar from the top right, browse with the arrow keys and verify the port and hardware ID before pressing Enter. Opening a port or changing DTR/RTS can reset some boards.
+2. **Set the baud rate.** Click the number in the top bar to change it without disconnecting. The desktop remembers successful changes by port and hardware ID. New devices default to 115200, 8N1, no flow control and DTR/RTS off.
+3. **Choose who can write.** Before connecting an assistant, open **Shared** in the top bar and select **Read-only** or **Approve write**. The **Collab** tab on the right lists connected clients and the current policy.
+4. **Send a command.** Edit it in the bottom sender or type directly into the focused terminal. Direct input is on by default. Check the prompt first, since a single Enter can run pending input.
 
-1. Launch SerialDuo from the Start menu or double-click `SerialDuo.exe` in the portable folder.
-2. Press `Ctrl+K` to search by COM port, hardware description, or alias. Select your device. If another terminal already has that COM port open, disconnect it first. You can [reconnect through Telnet](#connect-windterm) once SerialDuo opens the port.
-3. **Opening a port or toggling DTR or RTS can reset the board.** Check the device, baud rate, and [other port settings](#port-settings-and-reconnection). Click **Connect** (连接串口). The terminal shows live output by default.
+The bottom **Direct / Read-only** switch controls direct keyboard input in this window. To restrict external clients, use the [write policy](#write-access) in the top bar.
 
-**Change the app language** by pressing `Ctrl+,`, choosing **English** or **简体中文** under **Language** (界面语言), and clicking **Save** (保存).
+**Switch tabs to keep capturing.** Closing a connected tab with **×** disconnects that port for everyone and stops capture. Saved history remains searchable.
 
 ### Command line
 
-Open PowerShell in the extracted folder. With no arguments, `serialduo-cli.exe` prints help and `SerialDuo.exe` opens the desktop window. Both support the same commands and share the service, ports and logs for your Windows account.
+Open PowerShell in the extracted folder. Replace `COM6` and the baud rate with your device’s values. If the desktop already opened the port, skip `open` and check the active settings and permissions with `status`.
 
 ```powershell
-.\serialduo-cli.exe ports
-$state = .\serialduo-cli.exe status | ConvertFrom-Json
-$state.running
-.\serialduo-cli.exe status COM6
+$sd = '.\serialduo-cli.exe'
+& $sd ports
+& $sd open COM6 --baudrate 115200 --permission approve_write
+& $sd status COM6
+& $sd read COM6 --max-bytes 4096
+& $sd search COM6 watchdog --limit 20
 ```
 
-**Updating scripts** — `ports` and `status` never start the service. A stopped service used to cause a nonzero exit. Both queries now succeed with exit code `0`, `running: false` and `open: []`. Check `running` in the JSON response. The `ports` command also lists detected devices in `available`. For `status COM6`, `open` is a boolean and `connected` indicates whether the device is still connected. Connection failures, incompatible protocols and invalid arguments produce an error on stderr and a nonzero exit code.
+`ports` and `status` leave a stopped service alone and report `running: false` with exit code 0. Use `profiles list` to find a device profile. You can substitute a unique alias or profile ID for `COM6`. Check the hardware identity after moving an adapter.
 
-| Command | Behavior |
-| --- | --- |
-| `start`, `stop` | Reuse a running service or stop an idle one. Repeating either command succeeds. Stop fails while ports are open. |
-| `open COM6 --baudrate 115200` | Start the service if needed. Check device and settings first. Opening a port or toggling DTR or RTS can reset the board. |
-| `read COM6`, `tail COM6` | Read an open port. Use `--cursor` with `read` to resume. The `tail` command streams one JSON line per nonempty chunk starting at the oldest buffered data. Press Ctrl+C to exit. |
-| `send COM6 "uptime"` | Write the exact UTF-8 text once to an open port, without a newline. A successful write does not prove execution. |
-| `search COM6 "error" --limit 20` | Start the service if needed and search saved logs even after the port closes. Repeat with the same keyword and pass the returned `before` to `--before` until it is `null`. CLI and MCP tokens use different formats. Keep each token with the interface that issued it. |
-| `close COM6` | Close the shared port after all users have finished. |
-| `mcp` | Start an MCP session over stdio. Initialization and tool listing leave the service stopped until a tool needs it. |
+Run these examples individually. The first two assume a Linux shell on the board and need desktop approval under the policy above. `send` adds no line ending by default. `execute` appends CR, ignores command echo and waits for a match. `wait` watches new output by default.
+
+```powershell
+& $sd send COM6 'cat /proc/uptime' --newline cr
+& $sd execute COM6 'dmesg | grep -i reset' --expect 'reset cause' --timeout 10 --capture
+& $sd wait COM6 --expect 'ready' --timeout 30
+& $sd marker COM6 'watchdog reset' --severity warn --incident
+& $sd export COM6 .\boot.log --format log --timestamps --include-tx
+```
+
+- `& $sd tail COM6 --from-end` follows new output. Use `--from-start` to begin at the oldest bytes in the live buffer or `--raw` to flush the byte stream directly to stdout. Press `Ctrl+C` to stop following.
+- `& $sd lock COM6 --ttl 60 -- send COM6 'uptime' --newline cr` holds a write lock for one command in the same session. Approval rules still apply.
+- `reconfig` changes serial parameters, `control` sets DTR/RTS and `break` sends BREAK. Check the board’s wiring and boot mode first. Run `& $sd --help` for all options.
+
+Output defaults to JSON. Exit codes are `0` for success, `1` for I/O or quota errors, `2` for arguments or cursors, `3` for service or protocol errors, `4` for port, history or capture state, `5` for permissions, locks or approvals, `6` for wait timeouts, `7` for partial writes and `130` for cancellation. For `PARTIAL_WRITE` inspect `error.details.bytes_written` and `total_bytes`. Check the board before retrying a timeout or partial write. A retry can execute a command twice.
 
 ### Set up Codex
 
-Starting with 2.2, one desktop window and multiple MCP sessions share a service per Windows account, even across folders and [compatible versions](#exit-and-update).
-
-Add this entry to your Codex `config.toml`. Set `command` to the absolute path of `SerialDuo.exe` or `serialduo-cli.exe`, then restart the MCP session.
+Add this entry to your Codex `config.toml`, set the absolute path and restart the MCP session. The desktop package includes `serialduo-mcp.exe`, which runs without a console window. If you have only the CLI, substitute `serialduo-cli.exe` and keep the `mcp` argument.
 
 ```toml
 [mcp_servers.serialduo]
-command = 'C:\Tools\SerialDuo\SerialDuo.exe'
+command = 'C:\Tools\SerialDuo\serialduo-mcp.exe'
 args = ["mcp"]
 ```
 
-### Other MCP clients
+Try a read-only task first to confirm that the assistant can find the expected logs.
 
-**MCPB on Windows x64.** Download `serialduo-mcp-win32.mcpb` from the [most recent release that includes it](https://github.com/Eicooool/SerialDuo/releases) and install it in a compatible client. The bundle includes `SerialDuo.exe` and may have an earlier version than the desktop app. The service can keep running after an MCP session ends. See [how to stop it](#exit-and-update).
+> Use only `list_ports` and `search_history`. Find recent watchdog events for COM6, group them by `boot_id` and report the last warning before each timeout. Leave the port state unchanged and send no input.
 
-For manual setup, configure your client to run `SerialDuo.exe mcp` over stdio. In Claude Code, run the following command.
+To try the Ethernet check shown above, first confirm that COM6 is at a Linux shell prompt, the board has `ethtool` and the interface is `eth0`. Select **Approve write** and keep the desktop open.
 
-```powershell
-claude mcp add serialduo -- C:\Tools\SerialDuo\SerialDuo.exe mcp
-```
+> Check the last failed ping on COM6. Request approval to run only `ethtool eth0 | grep "Link detected"`. Explain what the command checks. Annotate the reply with `annotate_log` and leave the network settings unchanged.
 
-For Cursor, edit `~/.cursor/mcp.json`. For Claude Desktop, edit `claude_desktop_config.json`.
+Other stdio clients can launch the same executable. Here is an example for clients that use `mcpServers`. Change the outer key to `servers` if your client uses that format.
 
 ```json
 {
   "mcpServers": {
     "serialduo": {
-      "command": "C:\\Tools\\SerialDuo\\SerialDuo.exe",
+      "command": "C:\\Tools\\SerialDuo\\serialduo-mcp.exe",
       "args": ["mcp"]
     }
   }
 }
 ```
 
-VS Code (`.vscode/mcp.json`) uses the same shape with a `servers` key instead of `mcpServers`.
-
-### Try a read-only log search
-
-To reserve write access for yourself, click **Shared write** (共享写入) in the upper right. Next to **This window** (本窗口), select **Exclusive** (独占写入). The service will reject writes to this port from every other session.
-
-Try this prompt in Codex, replacing COM6 with your port.
-
-> Use SerialDuo to check whether COM6 is connected. If it isn’t, stop. If it is, report the baud rate and local Telnet address, then show the five most recent lines containing watchdog, with their UTC timestamps and original text. Keep this read-only. Don’t open or close any ports, change settings, or send any characters.
-
-Even if the search finds no matches, the baud rate and Telnet address should match the desktop window. New output keeps appearing while Codex searches. When you want the assistant to send a command, [hand off write access](#hand-off-write-access).
-
-## Share a serial port
-
-```text
-Desktop  ───────────┐
-WindTerm ── Telnet ─┼── SerialDuo service ── COM6 ── Board
-Codex    ── MCP ────┘
-```
-
 ### Connect WindTerm
 
-Right-click the connected port and choose **Copy Telnet address** (复制 Telnet 地址). Create a Telnet session in WindTerm using that address. SerialDuo tries port 2300 plus the COM number, so COM6 usually maps to `127.0.0.1:2306`. If the port is busy, SerialDuo picks another one. Use the address shown in the window. Wait for the welcome message and Telnet negotiation to finish before typing Chinese characters.
+Connect the device in SerialDuo and copy the Telnet address from the permission menu at the top right. Create a **Telnet** session in WindTerm using `127.0.0.1` and the assigned port. The default port can change every time you reopen the device. Scripts can read `telnet` from `status COM6`.
 
-### Hand off write access
+For a plain byte stream, add `--raw-tcp` when opening the port and connect to the returned `raw_tcp` address. Use `--telnet-mode read_only` to restrict Telnet writes or `disabled` to turn it off. Both listeners bind to loopback and reject initial HTTP requests by default, recording a `security_reject` event. Keep the endpoints off untrusted networks.
 
-Click **Shared write** (共享写入) or **Exclusive write** (独占写入) in the upper right to open **Connections** (连接管理). If someone holds the write lock, click **Unlock** (解除独占) first. Then grant exclusive access to the desktop window, a specific Telnet client, or an MCP session. You can also disconnect individual Telnet clients here.
+## Write access
 
-Other sessions can keep reading while the lock is held. The service rejects their writes immediately and never replays them. The lock is released when the holder disconnects or the serial connection drops.
+The permission menu shows connected clients, the current write lock and local endpoints. The default policy for a new configuration is `shared`.
 
-**Check for a partially typed command before handing over control.** Shared input can interleave, and pressing Enter may run a command someone else started. A successful write, an echoed command, or a matching prompt alone cannot tell you whether the command took effect. After a timeout or disconnect, check the device state before retrying.
+| Policy | Who can write |
+| --- | --- |
+| `read_only` | The desktop operator can write. External clients can observe |
+| `approve_write` | Review the client, port and request in the banner. Allow once with `Alt+Y`, deny with `Alt+N` or grant that session 10 minutes |
+| `shared` | Clients take turns writing through a queue. Everyone sees the same replies |
+| `exclusive` | Only the lock holder can write. Everyone else can read |
+
+External input that matches a high-risk command rule requires approval even during a temporary grant or a shared session. If approval is required and no desktop is available, or no one responds within the default 30 seconds, the request fails. Rules only catch configured patterns. Read the command before approving it.
+
+An external write lock defaults to a 300-second lease. Use the stop button at the top of a terminal pane to cancel the task shown there. When it is the only task and belongs to an external client, the button also requests a write lock takeover. `Ctrl+Shift+E` requests a takeover and cancels all running tasks on the active port. A successful takeover switches to exclusive access. To resume collaboration, release the lock and restore the desired policy. Bytes already sent to the device cannot be recalled.
 
 ## Terminal guide
 
-### Port settings and reconnection
-
-On startup, SerialDuo lists ports without opening them. Launching it again brings the existing window forward. Press `F5` to refresh or `F2` to rename a port. Searching filters the list. Click a result or press `Enter` to switch ports. Pinned ports stay visible offline. Unpinning restores the previous offline visibility setting.
-
-| Client | Initial baud rate | Other defaults |
+| Action | Default shortcut | Behavior |
 | --- | --- | --- |
-| Desktop app | 1500000 for COM6, COM9, COM10, and COM11. 115200 for other ports. | 8N1, no flow control, DTR and RTS low |
-| MCP `open_port` | 115200. Specify the baud rate explicitly. | 8N1, no flow control, DTR and RTS low |
+| Command palette | `Ctrl+Shift+K` | Search for a port, an action or a saved command. `Ctrl+K` also works outside direct input. With the default shortcuts, `Ctrl+K` in the live terminal sends `0x0B` to the device. |
+| Sender | `Ctrl+Shift+B` | Toggle the sender or reopen it with **Send** in the status bar. Enter sends one line, Ctrl+Enter sends multiline text. HEX, repeat and the command library share a 65,536-byte limit per send including the line ending |
+| Direct input | `Ctrl+Shift+I` | `Ctrl+C` copies a selection or sends `0x03`. `Ctrl+V` normalizes line endings to CR and asks before pastes over 4 KiB. Esc goes to the device |
+| Find / History | `Ctrl+Shift+F` / `Ctrl+Shift+H` | Search the current view or filter saved events by boot, event type, keyword or regex |
+| Split | `Ctrl+\` | Compare two ports side by side or vertically. Broadcast applies to the sender and command library. Direct input goes only to the active port |
+| Incident | `Ctrl+Shift+M` | Save port settings, recent events, a boot summary and references to related captures |
 
-Saved port settings take precedence in the desktop app. Press `Ctrl+,` to open **Settings** (全局设置).
+The block cursor follows device output and previews your typing until the board echoes it. If the terminal loses focus, the first Enter refocuses it and returns to the bottom. Holding that key sends nothing. Once focused, Enter sends a carriage return and Tab sends `0x09`. Search fields, the sender and dialogs keep their own Enter actions.
 
-Choose **Language** (Simplified Chinese or English) and **Theme** (Light, Dark, or System), then click **Save**. System follows Windows as it switches between light and dark. The default theme is Light. Changing these options keeps active connections and terminal encoding intact.
+- **More → Show inline TX** shows MCP commands in purple and CLI, Telnet and Raw TCP writes in plain text. Standalone carriage returns and line feeds remain in HEX and history without taking up a live row.
+- **More → Local echo (show GUI TX)** adds desktop writes to the live view when inline TX is visible. Local echo is off by default. Board echoes still appear as RX, so enabling both can display a command twice.
+- **History** remains available after a disconnect. Verify the board before reconnecting.
 
-Automatic reconnection only applies to ports this window opened and then lost unexpectedly. SerialDuo cancels a reconnect attempt if a known hardware ID changes. Different devices can report the same ID, so turn off automatic reconnection before swapping boards.
+### Hand the port to a flasher
 
-### Read and send data
+`& $sd suspend COM6 --reason flashing` releases the physical handle and retains the clients, live buffer and history. Use `& $sd resume COM6` when the other tool finishes. SerialDuo cannot record output while the port is suspended.
 
-| Task | How to do it |
-| --- | --- |
-| Follow live output | Click a log line or scroll up to hold your place. Click **Scroll to end** (滚动到末尾) to follow new output again. With direct input off, right-click the output area to toggle timestamps or hex display. |
-| Pause the display | Pausing blocks direct input. Click **Resume** (继续) to continue. The service keeps collecting data. Each port has a 1 MiB live buffer that overwrites the oldest bytes when full. |
-| Search live output | On a connected port, press `Ctrl+F` and type a keyword. By default, the search covers only the live output retained in this window. Press `Enter` for the next match or `Shift+Enter` for the previous one. Press `Esc` to close the search bar or `Ctrl+L` to clear the current view. |
-| Search history | Select **Search history** (搜索历史) in the search bar or the port’s right-click menu. Without an active session, `Ctrl+F` opens history directly. Type a keyword and press `Enter` to search retained output on disk, or leave it blank to browse all entries. Scroll to the top to load older entries or matches, up to 200 per page. Press `Esc` to exit, or click **Back to live** (返回实时) while connected. |
-| Export received data | Right-click a port and choose **Export log** (导出日志). SerialDuo decodes the received bytes using the window’s encoding and saves UTF-8 text as `.log` or `.txt`. |
-| Edit before sending | Click **Commands** (指令发送) on the terminal toolbar to open the editor. Press `Enter` to send one line, `Shift+Enter` to insert a line break, or `Ctrl+Enter` to send multiple lines. The window keeps a separate draft for each port. Use ↑ and ↓ to recall up to 50 commands successfully written to that port. |
-| Type directly | **Direct input** (键盘直输) on the toolbar is off by default. Turn it on to send keystrokes and pasted text from the output area straight to the port when you have write access. Switching ports, starting a new session, or searching history turns it off. |
-
-Text commands end in CRLF by default. You can choose LF or no line ending. In HEX mode, enter pairs of hexadecimal digits, one pair per byte. HEX mode defaults to no line ending. Clicking a saved command fills the editor so you can review it before sending. The desktop window supports UTF-8, GB18030, and Latin-1 independently of Telnet and MCP.
-
-**Clearing the screen affects only this window.** Each port keeps separate clear points for live output and history searches. Clearing a view leaves disk logs, other clients’ read positions, exports, and MCP history results intact.
+To automate the handoff, use `& $sd wrap COM6 -- flasher.exe --port COM6`. Replace the example after `--` with the actual program and its arguments. When the child exits, SerialDuo tries to reopen the port and check its hardware ID. After a successful resume, `wrap` returns the child’s exit code. A suspension timeout raises a warning. If you see `HWID_MISMATCH`, verify that the original device is attached.
 
 ## MCP tools
 
-Call `list_ports` first. Check `available` for detected devices and `open` for ports the service already manages. If the target is open, use `port_status` to check its settings and write access. Only call `open_port` when you need to open a new connection. For example, after confirming that the board on COM6 uses 1500000 baud, pass these arguments to `open_port`.
+The stdio server offers 26 tools, request cancellation and progress notifications. Initialization and tool discovery leave the serial port closed. Text reads default to `strip_ansi: true` and `include_base64: false`.
 
-```json
-{"port":"COM6","baudrate":1500000}
-```
-
-| Tool | Behavior |
+| Task | Tools |
 | --- | --- |
-| `list_ports`, `port_status` | Inspect detected devices, open ports, connected clients, and write locks. `list_ports` never opens a port. |
-| `open_port`, `close_port` | Reuse an open port with matching settings. The service rejects conflicting settings. Closing a port affects everyone using it. |
-| `read_output` | Omit `cursor` to start at the oldest byte in the live buffer. For new output only, start with `cursor_end` from `port_status`. Pass the returned `cursor` to the next read and check `has_more` and `bytes_lost`. Get a fresh cursor after reopening the port. |
-| `search_history` | Search saved device output, even after disconnecting. Matching is literal and case-insensitive, with UTC timestamps. Each page defaults to 100 matches, up to 500. Pass the returned `before` token with the same port and keyword for older matches. A null `before` marks the oldest page. |
-| `send`, `send_bytes` | `send` writes text in the specified encoding without adding a newline. For raw bytes, pass Base64-encoded data in `base64_data` to `send_bytes`. |
-| `execute` | Write text plus a line ending and wait for the literal string in `expect`. The default line ending is `\r`. Set `timeout` to a value from 0.1 to 120 seconds. It defaults to 10 seconds. |
-| `lock_port`, `unlock_port` | Acquire or release exclusive write access for the current MCP session. Release the lock as soon as you finish. |
+| Discover and manage devices | `list_ports`, `port_status`, `open_port`, `close_port` |
+| Read, search and compare | `read_output`, `search_history`, `get_screen_snapshot`, `diff_boots` |
+| Send and wait | `send`, `send_bytes`, `execute`, `wait_for`, `run_sequence` |
+| Coordinate access | `lock_port`, `unlock_port`, `suspend_port`, `resume_port` |
+| Control hardware | `control_lines`, `send_break`, `reconfigure_port` |
+| Review captures and record incidents | `read_capture`, `search_capture`, `add_marker` |
+| Collaborate in the terminal | `report_activity`, `annotate_log`, `report_finding` |
 
-### Capture long output
+In **Settings → AI collaboration**, toggle live activity, command intent and expected results, inline log annotations, or findings and notifications independently. All four default to on. Saving applies the changes to all ports. Turning a feature off stops new reports and hides its content in the terminal. Turn it back on to see saved records. Serial traffic, approvals and danger warnings are unaffected.
 
-Starting in 2.1.0, `execute` accepts a boolean `capture` option. If you omit it or set it to `false`, the response includes up to the last 65,536 bytes. `bytes_lost` counts both gaps in the input and bytes trimmed from the beginning.
+**Follow an investigation.** Click the activity indicator at the top of a terminal pane to see MCP command requests, waits and longer reads for that port. Clients can describe their work with `report_activity`. The message expires after 60 seconds by default. Pass `done: true` to clear it early. Try this prompt on an already open port.
 
-To save a longer response, set `capture` to `true`. Before using this example, confirm that the device, command, and shell prompt match your setup.
+> Check the current boot on COM6 for I²C timeouts. Use report_activity to describe your task and search_history to find the relevant RX lines. If you find evidence, cite it with annotate_log and use report_finding to separate observations from possible causes. Clear your activity when done. Send no serial input.
 
-```json
-{"port":"COM6","text":"dmesg","expect":"msh />","capture":true}
+These three tools send no bytes to the device. For an annotation, use the `boot_id`, `seq` and a unique `quote` from the same UTF-8 RX line. Click an annotation to inspect the quote and locate the source. Annotations and findings are saved as local history markers. Error findings also trigger a notification. Keep credentials out of notes.
+
+Clients can include `purpose` and `expected_result` with `send`, `send_bytes` and `execute`. The approval banner and TX details show these client-supplied descriptions. Check the command, approval scope and actual device response independently.
+
+**Live output and history.** `read_output` uses a 1 MiB live buffer. Pass `cursor` unchanged on the next read and check `bytes_lost`. `search_history` also works on closed ports. To page back, pass the returned `before` token (`v2:…`) with the same filters. The CLI equivalents are `read --cursor` and `search --before`. The two cursors are distinct. Restart the search without a token after `HISTORY_CHANGED`.
+
+**Long output.** With `capture: true`, `execute` and `wait_for` save a file only once output exceeds 64 KiB. Check `preview`, `capture_complete`, `capture_error` and `rx_gap_bytes`, then page or search by `capture_id`. `capture_path` is relative to the log root and `capture_abs_path` is absolute. The CLI offers `--capture` and `captures list/read/search/prune`.
+
+**Incidents.** Profile triggers can mark an event or save an incident automatically. To create one manually, call `add_marker` with `create_incident: true` and read the returned `incident_resource_uri`. Clients can access nine resource types.
+
+```text
+serialduo://ports
+serialduo://profiles
+serialduo://commands
+serialduo://port/{port}/plot
+serialduo://port/{port}/screen
+serialduo://port/{port}/captures
+serialduo://port/{port}/capture/{capture_id}
+serialduo://incidents
+serialduo://incidents/{incident_id}
 ```
-
-Capture starts at the receive position just before the write. It includes the rest of the chunk containing the match. The returned `cursor` points past that chunk. Asynchronous logs and echoes from other clients can appear in the capture. `additional_writes_observed` counts other writes during the operation.
-
-| Bytes received with capture enabled | Where to find the data |
-| --- | --- |
-| Up to 65,536 | Read `text` or `base64` directly. `capture_path` is `null` and `saved_bytes` is 0. |
-| Over 65,536 | After a successful save, resolve `capture_path` relative to `log_directory` from `list_ports` to find the raw file. `preview.head` and `preview.tail` show the first and last 1,024 bytes. A preview boundary can split a multibyte character. |
-
-Check `outcome` to see how the wait ended. Its value is `matched`, `timeout`, or `disconnected`. A timeout or disconnect still returns or saves the data read so far. Check `capture_complete` separately. A value of `true` means there were no gaps and all bytes read were returned or saved.
-
-With capture enabled, two fields replace `bytes_lost`. `rx_gap_bytes` counts missing input bytes and `preview_omitted_bytes` counts bytes left out of the preview. For example, if the service receives and saves 70,462 consecutive bytes, `received_bytes` and `saved_bytes` both equal 70,462. The preview omits 68,414 bytes and the input gap is zero. If saving fails, check `capture_error`.
-
-Each capture is limited to 128 MiB. Capture files can take up to 512 MiB per port. The service cannot save a new file that would exceed either limit. Captures are separate from the log capacity limit, so move or delete old captures as needed.
 
 ## Exit and update
 
-| Goal | What to do |
-| --- | --- |
-| Close the window and keep collecting data | Click **×** in the upper right. Depending on your settings, the window closes or minimizes to the system tray. The service keeps running. |
-| Release one port | Check that everyone is finished, disconnect Telnet clients, wait for active commands and writes to finish, and release any lock held by another session. Click **Disconnect** (断开连接). |
-| Stop or restart the service | Disconnect all ports and cancel pending reconnects. Open **…** in the lower left and choose **Stop service** (停止后台) or **Restart service** (重启后台服务). |
-| Quit immediately | Right-click the tray icon and choose **Quit** (退出). This closes the window and service without confirmation, disconnects every port and Telnet client, and cancels queued writes. An active write may stop partway through. |
+The service can continue recording after a window or MCP session closes. A service started by the CLI or MCP exits after 600 idle seconds by default when no desktop is connected and no ports are managed. A service launched by the desktop or with plain `serve` stays up by default.
 
-**Using only MCPB?** The `stop` command fails if any ports are open. Check `open` in the `list_ports` response and close each port with `close_port` once everyone has finished. End your MCP sessions, then stop the service from PowerShell.
+- **Updating 2.3.x** — Check `status` and coordinate with other users. Close each port with `close COM6`, run `stop`, then exit the desktop and MCP clients before replacing the files. `stop --force` interrupts all sessions.
+- **Upgrading from 2.2.x or earlier** — Close ports in the old version and exit the old clients. SerialDuo 2.3.0 uses IPC v2 and cannot reuse the older service protocol. To migrate portable settings, place the new executable beside the old `config\` folder before first launch. SerialDuo does not scan other extraction folders. You can run these commands before opening the window.
 
 ```powershell
-& "$env:LOCALAPPDATA\SerialDuo\runtime\SerialDuo-service.exe" stop
+.\serialduo-cli.exe stop --legacy
+.\serialduo-cli.exe migrate --dry-run
+.\serialduo-cli.exe migrate
 ```
 
-**Upgrading from 2.1.x.** Stop each old service from its original folder before replacing the executable. Exit old MCP sessions and update their launch paths. Version 2.2 cannot detect a 2.1.x service running from a different folder. It does not migrate settings or logs. Note any custom log folder before opening the new version and select it again after upgrading.
-
-**Upgrading from 2.2.0.** Once capture has finished and all ports are closed, end old MCP sessions and stop the old service. Update all desktop copies and MCP bundles before restarting. History paging and custom log capacity require service version 2.2.1 or later. Opening the 2.2.0 desktop app can reset the capacity setting, and the old service can trim larger logs to the previous 8 MiB limit.
-
-**Mixing versions from 2.2 onward.** When versions differ but the internal service protocol is compatible, SerialDuo reuses the running service. The desktop app shows a warning and `list_ports` returns `version_warning`. An incompatible protocol blocks the connection. Use the original version to stop the service manually, then start the new version. A version mismatch never triggers an automatic upgrade or restart.
+`stop --legacy` only stops a legacy service with no active ports. Migration also runs automatically on first start. It reads the data and executable directories, backs up the original JSON under `config\backup-v2\` and preserves explicit settings. Running migration again preserves settings that already use schema version 3.
 
 ## Logs and settings
 
-Open **…** in the lower left and choose **Open log folder** (打开日志目录). Starting with 2.2, all copies under the same Windows account share the following paths under `%LOCALAPPDATA%\SerialDuo`.
+Clients under the same Windows account default to `%LOCALAPPDATA%\SerialDuo`. An empty `.portable` file beside the executable selects the adjacent `data\` folder. An absolute path set with `SERIALDUO_HOME` or `--home` takes precedence. Point all clients at the same directory to share a session.
 
-| Path | Contents |
+| Default path | Contents |
 | --- | --- |
-| `config/logging.json` | Log folder (defaults to `logs/`) and per-port log capacity (`log_capacity_mib`) |
-| `logs/COMx/events.jsonl` | Port events. `rx` records incoming data. `tx` records a write attempt and its source. A failed write adds a `tx_error` event. |
-| `logs/COMx/previous.jsonl` | Legacy log, still available for search and export and excluded from the current log limit |
-| `logs/COMx/captures/*.log` | Raw bytes saved by individual MCP captures |
-| `runtime/` | Service lock, connection credentials, `SerialDuo-service.exe`, `serve-error.log` and `gui-error.log` |
+| `config/settings.json`, `config/profiles.json` | Window and serial defaults, permissions, device matching, aliases and triggers |
+| `config/commands.json`, `config/logging.json` | Command library, log location, segment size and capture quota |
+| `logs/COM6/segments/` | RX, bytes actually written, their sources and port events. Defaults to 32 MiB per port in 4 MiB segments. Legacy `previous.jsonl` and `events.jsonl` remain searchable read-only |
+| `logs/COM6/captures/`, `logs/COM6/incidents/` | Long output and incident reports. Captures have a 128 MiB file limit and a 512 MiB default quota with least-recently-used eviction |
+| `runtime/` | Service credentials, versioned service executables and WebView2 data |
 
-Each desktop copy keeps these files next to its own executable.
-
-| Path | Contents |
-| --- | --- |
-| `config/settings.json` | Default port settings and window preferences |
-| `config/ports.json` | Per-port settings, aliases, pinned ports, and offline visibility |
-| `config/commands.json` | Three saved command slots |
-| `runtime/webview/` | WebView2 data, including where each view was cleared |
-
-In **Settings → Log storage → Log capacity**, enter a whole number from 1 to 128 MiB. The default is 8 MiB. The limit applies separately to each port’s `events.jsonl`. If the next event would exceed the limit, SerialDuo drops the oldest records, keeps the latest complete records up to about 90% of the limit, then appends the new event.
-
-Restart the service to apply folder or capacity changes. Existing logs stay in their original location. If you lower the limit, the next write trims any oversized file for that port. Check `log_capacity_mib` in the `list_ports` response for the active limit.
-
-The management interface and Telnet endpoints listen only on the loopback address. **Keep Telnet ports local and both folders private.** Settings, logs, and echoed input can contain credentials. Base64 provides no encryption. Keep passwords out of saved commands. Distribute only packages created by the build scripts.
-
-## FAQ
-
-**Can I see what the assistant sent?**
-
-If the device echoes input, you’ll usually see the command in the terminal. When echo is off, the live view has no separate display of assistant input. To review a write attempt, find its `tx` record in the [event log](#logs-and-settings). `source` identifies the session and `base64` holds the bytes it tried to send. A failed write also generates a `tx_error` record.
-
-**Why are several SerialDuo.exe processes still running after I close the window?**
-
-Each `SerialDuo.exe mcp` process handles a separate stdio session. They share one `SerialDuo-service.exe` process. Initializing MCP and listing tools do not start the service. Calling a tool starts it on demand. Quitting from the tray stops the service, but the MCP host can keep its sessions alive. Ending an MCP session leaves open ports connected. Check `open` in the `list_ports` response to see which ports the service holds.
-
-**Why does an export contain more lines than my history search results?**
-
-History starts with the newest page. Scroll up to load more, or search directly for a keyword even if it occurs before the most recent 200 entries. Each page returns up to 4,096 characters per line and 65,536 characters in total. History searches match each received line, including ANSI control sequences sent by the device and excluding timestamps added by the app. History regular expressions do not support lookaround or backreferences. The keyword and the point where you cleared the view also affect which lines appear. An export reads all received records still on disk.
-
-For MCP, a non-null `before` means older matches are available. The `incomplete` flag indicates a gap or a clipped line. Either condition sets `truncated` to `true`. If older logs are overwritten and the page token expires, start a fresh search.
-
-**What if the service won’t start?**
-
-Check that `%LOCALAPPDATA%\SerialDuo\runtime` is writable and look for `serve-error.log` there. For window issues, also check `gui-error.log` in that folder and make sure the desktop app can write to its own folder. Remove sensitive information before sharing error reports.
+Review commands, device replies, identifiers and credentials before sharing logs. Distribute the release packages and keep personal `data\` and `runtime\` folders private.
 
 ## Build from source
 
-On Windows x64, install stable Rust for MSVC, the MSVC C++ build tools and the Windows SDK. From the repository root, run `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/portable.ps1 -Cli` to build `portable/serialduo-cli/serialduo-cli.exe` and its ZIP. If npm is installed, `npm run cli` runs the same script.
-
-For desktop builds, also install Node.js 24 and run these commands from the repository root.
+On Windows x64, install stable Rust for MSVC, the MSVC C++ build tools and the Windows SDK. For desktop builds, add Node.js 24 and WebView2. To build just the CLI, run `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/portable.ps1 -Cli`.
 
 ```powershell
 npm ci
+npm run portable
+npm run cli
 npm run setup
 ```
 
-The installer appears in `src-tauri/target/release/bundle/nsis/`. To build the ZIP in `portable/`, run `npm run portable`. See `docs/DEVELOPMENT.md` in the source repository for development, testing, and release instructions in Chinese.
+The [development guide](https://github.com/Eicooool/SerialDuo/blob/main/docs/DEVELOPMENT.md) covers the simulated UI, tests for all three builds and MCPB packaging.
 
 ## License
 
-SerialDuo follows the usage model of [dongqifan/serial-hub_mcp at cd6781b](https://github.com/dongqifan/serial-hub_mcp/tree/cd6781b1ba9c5b2a27e4f33cf2bb7354b4d08cc0) and is released under the [MIT License](LICENSE).
+SerialDuo follows the usage model of [dongqifan/serial-hub_mcp @ cd6781b](https://github.com/dongqifan/serial-hub_mcp/tree/cd6781b1ba9c5b2a27e4f33cf2bb7354b4d08cc0) and is released under the [MIT License](LICENSE).

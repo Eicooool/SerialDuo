@@ -9,14 +9,30 @@ use tokio_util::sync::CancellationToken;
 pub(crate) fn inventory() -> Result<Vec<Value>> {
     use serialport::SerialPortType;
     let mut rows = Vec::new();
+    #[cfg(windows)]
+    let topology = super::hotplug::windows::topology();
     for info in serialport::available_ports().map_err(|e| ErrorPayload::io("", e))? {
         let Ok(port) = super::name(&info.port_name) else {
             continue;
         };
+        #[cfg(windows)]
+        let entry = topology.get(&port);
+        #[cfg(windows)]
+        let (location, interface) = entry
+            .map(|v| (v.location.as_deref(), v.interface))
+            .unwrap_or_default();
+        #[cfg(not(windows))]
+        let (location, interface): (Option<&str>, Option<u8>) = (None, None);
         let (description, hwid) = match info.port_type {
             SerialPortType::UsbPort(usb) => {
                 let mut id = format!("USB VID:PID={:04X}:{:04X}", usb.vid, usb.pid);
-                if let Some(serial) = usb.serial_number {
+                #[cfg(windows)]
+                let serial = usb
+                    .serial_number
+                    .filter(|_| entry.is_some_and(|v| v.unique));
+                #[cfg(not(windows))]
+                let serial = usb.serial_number;
+                if let Some(serial) = serial.filter(|s| !s.is_empty()) {
                     id.push_str(&format!(" SER={serial}"));
                 }
                 (
@@ -35,17 +51,27 @@ pub(crate) fn inventory() -> Result<Vec<Value>> {
         };
         let suffix = format!(" ({port})");
         let description = description.strip_suffix(&suffix).unwrap_or(&description);
-        rows.push(json!({"port":port,"description":description,"hwid":hwid}));
+        rows.push(
+            json!({"port":port,"description":description,"hwid":hwid,"usb_location":location,"usb_interface":interface}),
+        );
     }
     #[cfg(feature = "test-loopback")]
     {
         rows.retain(|p| p["port"] != "COM65535");
-        rows.push(json!({"port":"COM65535","description":"Memory loopback","hwid":"USB VID:PID=0000:FFFF SER=LOOP"}));
+        rows.push(json!({"port":"COM65535","description":"Memory loopback","hwid":"USB VID:PID=0000:FFFF SER=LOOP","usb_location":null}));
     }
+    rows.sort_by(|a, b| a["port"].as_str().cmp(&b["port"].as_str()));
     Ok(rows)
 }
 
 pub(super) fn open(name: &str, config: &Config) -> Result<Arc<dyn Device>> {
+    open_checked(name, config, None)
+}
+pub(super) fn reopen(info: &Value, config: &Config) -> Result<Arc<dyn Device>> {
+    open_checked(super::text(info, "port", None)?, config, Some(info))
+}
+
+fn open_checked(name: &str, config: &Config, expected: Option<&Value>) -> Result<Arc<dyn Device>> {
     #[cfg(feature = "test-loopback")]
     if name == "COM65535" {
         return Ok(Arc::new(Loopback::default()));
@@ -53,12 +79,12 @@ pub(super) fn open(name: &str, config: &Config) -> Result<Arc<dyn Device>> {
     #[cfg(windows)]
     {
         Ok(Arc::new(
-            windows::Serial::new(name, config).map_err(|e| ErrorPayload::io(name, e))?,
+            windows::Serial::new(name, config, expected).map_err(|e| ErrorPayload::io(name, e))?,
         ))
     }
     #[cfg(not(windows))]
     {
-        let _ = config;
+        let _ = (config, expected);
         Err(ErrorPayload::io(name, "Opening COM ports requires Windows"))
     }
 }
@@ -203,7 +229,11 @@ mod windows {
     }
 
     impl Serial {
-        pub(super) fn new(name: &str, config: &Config) -> io::Result<Self> {
+        pub(super) fn new(
+            name: &str,
+            config: &Config,
+            expected: Option<&super::Value>,
+        ) -> io::Result<Self> {
             let path: Vec<u16> = format!(r"\\.\{name}").encode_utf16().chain([0]).collect();
             let raw = unsafe {
                 CreateFileW(
@@ -220,6 +250,21 @@ mod windows {
                 return Err(io::Error::last_os_error());
             }
             let file = unsafe { OwnedHandle::from_raw_handle(raw) };
+            // Verify again under the exclusive handle before applying DTR/RTS to a reused COM number.
+            if let Some(expected) = expected {
+                if !super::inventory()
+                    .map_err(|e| io::Error::other(e.to_string()))?
+                    .iter()
+                    .any(|d| {
+                        d["port"] == name
+                            && d["hwid"] == expected["hwid"]
+                            && d["usb_location"] == expected["usb_location"]
+                            && d["usb_interface"] == expected["usb_interface"]
+                    })
+                {
+                    return Err(io::Error::other("USB device changed during reconnect"));
+                }
+            }
             if unsafe { SetupComm(raw, 131_072, 65_536) } == 0 {
                 eprintln!(
                     "SetupComm warning for {name}: {}",

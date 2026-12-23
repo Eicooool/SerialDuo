@@ -4,7 +4,31 @@
 /portable/
 /src-tauri/gen/
 /src-tauri/target/
+
+# Local release packages
+/*.exe
+/SerialDuo-*-windows-*.zip
+/serialduo-cli-*-windows-*.zip
+/*.mcpb
+
+# SerialDuo portable data and local service state
+/.portable
+/data/
+/config/
+/logs/
+/runtime/
 *.log
 *.jsonl
 *.token
+
 .env
+.env.*
+!.env.example
+*.pfx
+*.p12
+*.key
+*.pem
+
+__pycache__/
+Thumbs.db
+.DS_Store

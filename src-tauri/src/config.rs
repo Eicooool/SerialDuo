@@ -1,5 +1,6 @@
 use crate::{err, hub::schema::validate, Result};
 use serde_json::{json, Value};
+mod transaction;
 use std::{
     collections::BTreeSet,
     env, fs,
@@ -7,6 +8,8 @@ use std::{
     path::{Path, PathBuf},
     sync::LazyLock,
 };
+use transaction::lock;
+pub use transaction::update;
 
 pub fn home() -> Result<PathBuf> {
     env::current_exe()
@@ -48,6 +51,13 @@ pub fn write_atomic(
     path: &Path,
     write: impl FnOnce(&mut fs::File) -> io::Result<()>,
 ) -> io::Result<()> {
+    stage(path, write)?.persist(path)?;
+    Ok(())
+}
+fn stage(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<tempfile::NamedTempFile> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -56,8 +66,7 @@ pub fn write_atomic(
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     write(temp.as_file_mut())?;
     temp.as_file().sync_all()?;
-    temp.persist(path)?;
-    Ok(())
+    Ok(temp)
 }
 
 pub static PROFILE_SCHEMA: LazyLock<Value> =
@@ -102,12 +111,19 @@ impl Default for Shared {
   "shortcut_scheme": "terminal_first",
   "encoding": "utf-8",
   "font_size": 13,
+  "ai_activity": true,
+  "ai_command_intent": true,
+  "ai_annotations": true,
+  "ai_findings": true,
   "tray": false,
   "tray_quit_behavior": "ask",
   "default_permission_policy": "shared",
   "dangerous_command_patterns": [
-    "(?i)\\b(flash_erase|mkfs|dd\\s+if=|rm\\s+-rf\\s+/|format|erase_all)\\b"
+    "(?i)(?:\\b(?:flash_erase|mkfs|format|erase_all|reboot|poweroff|shutdown|halt|ubiformat|wipefs|blkdiscard|saveenv|fastboot)\\b|\\b(?:nand|sf|mmc|mtd)\\s+erase\\b|\\bdd\\s+if=|\\brm\\s+-rf\\s+/|\\bAT&F\\b)"
   ],
+  "approve_hardware_controls": true,
+  "merge_preset_highlight_words": true,
+  "custom_highlights": [],
   "approval_timeout_seconds": 30,
   "lock_ttl_seconds": 300,
   "idle_shutdown_seconds": 600,
@@ -135,6 +151,18 @@ fn object_schema(properties: Value) -> Value {
     let keys = properties.as_object().unwrap().keys().collect::<Vec<_>>();
     json!({"type":"object","required":keys,"properties":properties,"additionalProperties":false})
 }
+
+const DEFAULT_ON: [&str; 6] = [
+    "ai_activity",
+    "ai_command_intent",
+    "ai_annotations",
+    "ai_findings",
+    "approve_hardware_controls",
+    "merge_preset_highlight_words",
+];
+
+const OLD_DANGER_PATTERN: &str =
+    r"(?i)\b(flash_erase|mkfs|dd\s+if=|rm\s+-rf\s+/|format|erase_all)\b";
 
 fn fill(schema: &Value, v: &mut Value) {
     if let Some(obj) = v.as_object_mut() {
@@ -180,7 +208,7 @@ impl Shared {
         let range = |lo: u64, hi: u64| json!({"type":"integer","minimum":lo,"maximum":hi});
         let strings = json!({"type":"array","items":{"type":"string"}});
         let profile = &PROFILE_SCHEMA["properties"]["profiles"]["items"]["properties"];
-        let settings = object_schema(json!({
+        let mut settings = object_schema(json!({
             "version":{"const":3},"defaults":serial_schema(),"language":{"enum":["zh-CN","en"]},
             "theme":{"enum":["light","dark","system"]},"shortcut_scheme":{"enum":["terminal_first","legacy"]},
             "encoding":profile["encoding"],"font_size":range(10,24),"tray":{"type":"boolean"},
@@ -190,6 +218,17 @@ impl Shared {
             "lock_ttl_seconds":range(10,3600),"idle_shutdown_seconds":range(0,86400),
             "error_words":strings,"warning_words":strings
         }));
+        // Older v3 settings omit these preferences. Keep all existing fields required.
+        for key in DEFAULT_ON {
+            settings["properties"][key] = json!({"type":"boolean","default":true});
+        }
+        let highlight = object_schema(json!({
+            "id":{"type":"string"},"name":{"type":"string"},"pattern":{"type":"string"},
+            "regex":{"type":"boolean"},"case_sensitive":{"type":"boolean"},"enabled":{"type":"boolean"},
+            "color":{"enum":["red","amber","green","blue","purple","cyan"]}
+        }));
+        settings["properties"]["custom_highlights"] =
+            json!({"type":"array","maxItems":32,"default":[],"items":highlight});
         let logs = object_schema(json!({"version":{"const":3},"directory":{"type":"string"},
             "log_capacity_mib":range(1,1024),"segment_size_mib":range(1,16),"capture_quota_mib":range(64,4096),
             "capture_eviction":{"enum":["lru","reject"]}}));
@@ -210,12 +249,18 @@ impl Shared {
         if !path.is_empty() && !Path::new(path).is_absolute() {
             return Err("Log directory must be absolute".into());
         }
+        let legacy = self.settings.get("approve_hardware_controls").is_none();
         for pat in self.settings["dangerous_command_patterns"]
-            .as_array()
+            .as_array_mut()
             .unwrap()
         {
+            // Upgrade the shipped rule in older v3 files without changing user-defined expressions.
+            if legacy && *pat == OLD_DANGER_PATTERN {
+                *pat = Self::default().settings["dangerous_command_patterns"][0].take();
+            }
             regex::Regex::new(pat.as_str().unwrap()).map_err(err)?;
         }
+        fill(&settings, &mut self.settings);
         fill(&PROFILE_SCHEMA, &mut self.profiles);
         let mut ids = BTreeSet::new();
         for p in self.devices() {
@@ -235,14 +280,17 @@ impl Shared {
         }
         Ok(())
     }
-    fn save(&mut self, dir: &Path) -> Result<()> {
-        self.validate()?;
-        for (file, v) in [
+    fn files(&self) -> [(&'static str, &Value); 4] {
+        [
             ("settings", &self.settings),
             ("profiles", &self.profiles),
             ("commands", &self.commands),
             ("logging", &self.logging),
-        ] {
+        ]
+    }
+    fn save(&mut self, dir: &Path) -> Result<()> {
+        self.validate()?;
+        for (file, v) in self.files() {
             let path = dir.join(format!("{file}.json"));
             let bytes = serde_json::to_vec_pretty(v).map_err(err)?;
             if fs::read(&path).ok().as_ref() != Some(&bytes) {
@@ -257,14 +305,18 @@ fn load_json(path: &Path) -> Result<Value> {
     serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
         .map_err(|e| format!("{}: {e}", path.display()))
 }
-pub fn load(root: &Path) -> Result<Shared> {
-    let dir = root.join("config");
-    let mut cfg = Shared {
+fn read(dir: &Path) -> Result<Shared> {
+    Ok(Shared {
         settings: load_json(&dir.join("settings.json"))?,
         profiles: load_json(&dir.join("profiles.json"))?,
         commands: load_json(&dir.join("commands.json"))?,
         logging: load_json(&dir.join("logging.json"))?,
-    };
+    })
+}
+pub fn load(root: &Path) -> Result<Shared> {
+    let dir = root.join("config");
+    let _lock = lock(&dir)?;
+    let mut cfg = read(&dir)?;
     cfg.validate()?;
     Ok(cfg)
 }
@@ -359,26 +411,22 @@ fn version(dir: &Path) -> Result<u32> {
 
 pub fn migrate(exe: &Path, root: &Path, dry: bool) -> Result<Value> {
     let dir = root.join("config");
-    let _lock = if dry {
+    let _lock = if dry && dir.join("migration.lock").is_file() {
+        let file = fs::File::open(dir.join("migration.lock")).map_err(err)?;
+        file.lock_shared().map_err(err)?;
+        Some(file)
+    } else if dry {
         None
     } else {
         fs::create_dir_all(&dir).map_err(err)?;
-        let lock = fs::File::options()
-            .write(true)
-            .read(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join("migration.lock"))
-            .map_err(err)?;
-        lock.lock().map_err(err)?;
-        Some(lock)
+        Some(lock(&dir)?)
     };
     let v = version(&dir)?;
     if v > 3 {
         return Err("Unsupported newer configuration version".into());
     }
     if v == 3 {
-        load(root)?;
+        read(&dir)?.validate()?;
         return Ok(json!({"migrated":false,"schema_version":3,"dry_run":dry}));
     }
     let mut cfg = Shared::default();
@@ -483,85 +531,6 @@ pub fn migrate(exe: &Path, root: &Path, dry: bool) -> Result<Value> {
     )
 }
 
-// Compatibility for the existing Tauri commands until the desktop switches to IPC v2.
-#[cfg(feature = "desktop")]
-pub fn read(exe: &Path, root: &Path) -> Result<Value> {
-    migrate(exe, root, false)?;
-    let cfg = load(root)?;
-    let mut p = cfg.settings.clone();
-    copy_fields(&mut p, &cfg.logging, &["directory", "log_capacity_mib"]);
-    p["aliases"] = json!({});
-    p["baud"] = json!({});
-    p["configs"] = json!({});
-    p["top"] = json!([]);
-    p["pins"] = json!([]);
-    p["reconnect"] = json!(cfg.devices().iter().any(|d| d["auto_reconnect"] == true));
-    for d in cfg.devices() {
-        if let Some(port) = d["match"]["port_fallback"].as_str() {
-            p["aliases"][port] = d["alias"].clone();
-            p["configs"][port] = d["serial"].clone();
-            p["baud"][port] = d["serial"]["baudrate"].clone();
-            if d["pinned"] == true {
-                p["pins"].as_array_mut().unwrap().push(json!(port));
-            }
-        }
-    }
-    let mut presets = vec![""; 3];
-    for (slot, cmd) in presets
-        .iter_mut()
-        .zip(cfg.commands["commands"].as_array().unwrap())
-    {
-        *slot = cmd["payload"].as_str().unwrap();
-    }
-    p["presets"] = json!(presets);
-    Ok(p)
-}
-
-#[cfg(feature = "desktop")]
-pub fn save(_exe: &Path, root: &Path, p: &Value) -> Result<()> {
-    let mut cfg = load(root)?;
-    copy_fields(
-        &mut cfg.settings,
-        p,
-        &[
-            "defaults",
-            "language",
-            "theme",
-            "encoding",
-            "font_size",
-            "tray",
-            "error_words",
-            "warning_words",
-        ],
-    );
-    copy_fields(&mut cfg.logging, p, &["directory", "log_capacity_mib"]);
-    let mut changes = Shared {
-        settings: cfg.settings.clone(),
-        ..Shared::default()
-    };
-    upgrade(&mut changes, p, &p["presets"], p["reconnect"] == true)?;
-    for item in changes.devices() {
-        let devices = cfg.profiles["profiles"].as_array_mut().unwrap();
-        if let Some(existing) = devices
-            .iter_mut()
-            .find(|d| d["match"]["port_fallback"] == item["match"]["port_fallback"])
-        {
-            copy_fields(existing, item, &["serial", "alias", "pinned"]);
-        } else {
-            devices.push(item.clone());
-        }
-    }
-    for cmd in changes.commands["commands"].as_array().unwrap() {
-        let commands = cfg.commands["commands"].as_array_mut().unwrap();
-        if let Some(existing) = commands.iter_mut().find(|c| c["id"] == cmd["id"]) {
-            copy_fields(existing, cmd, &["payload"]);
-        } else if !commands.iter().any(|c| c["payload"] == cmd["payload"]) {
-            commands.push(cmd.clone());
-        }
-    }
-    cfg.save(&root.join("config"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -615,6 +584,87 @@ mod tests {
     }
 
     #[test]
+    fn v3_defaults_only_fill_missing_preferences() {
+        let mut cfg = Shared::default();
+        cfg.settings
+            .as_object_mut()
+            .unwrap()
+            .remove("custom_highlights");
+        for key in DEFAULT_ON {
+            assert_eq!(
+                cfg.settings.as_object_mut().unwrap().remove(key),
+                Some(json!(true))
+            );
+        }
+        cfg.validate().unwrap();
+        assert_eq!(cfg.settings, Shared::default().settings);
+        for key in DEFAULT_ON {
+            cfg.settings[key] = json!("false");
+            assert!(cfg.validate().is_err());
+            cfg.settings[key] = json!(false);
+            cfg.validate().unwrap();
+            assert_eq!(cfg.settings[key], false);
+        }
+        cfg.settings["defaults"]
+            .as_object_mut()
+            .unwrap()
+            .remove("dtr");
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn old_rules_upgrade_without_rewriting_custom_expressions() {
+        let mut cfg = Shared::default();
+        let custom = r"(?i)\bflash_custom\b";
+        cfg.settings
+            .as_object_mut()
+            .unwrap()
+            .remove("approve_hardware_controls");
+        cfg.settings["dangerous_command_patterns"] = json!([OLD_DANGER_PATTERN, custom]);
+        cfg.validate().unwrap();
+        let rules = &cfg.settings["dangerous_command_patterns"];
+        assert_eq!(rules[1], custom);
+        let danger = regex::Regex::new(rules[0].as_str().unwrap()).unwrap();
+        for input in [
+            "rm -rf /",
+            "dd if=/dev/zero",
+            "reboot",
+            "poweroff",
+            "shutdown -r",
+            "halt",
+            "nand erase",
+            "sf erase",
+            "mmc erase",
+            "mtd erase",
+            "ubiformat",
+            "wipefs",
+            "blkdiscard",
+            "saveenv",
+            "fastboot",
+            "at&f",
+        ] {
+            assert!(danger.is_match(input), "{input}");
+        }
+        assert!(!danger.is_match("rebooted"));
+        cfg.settings["dangerous_command_patterns"] = json!([]);
+        cfg.validate().unwrap();
+        assert_eq!(cfg.settings["dangerous_command_patterns"], json!([]));
+    }
+
+    #[test]
+    fn v3_highlights_check_colors_and_limit() {
+        let mut cfg = Shared::default();
+        let rule = json!({"id":"r1","name":"I2C","pattern":"nack","regex":true,
+            "case_sensitive":false,"enabled":true,"color":"cyan"});
+        cfg.settings["custom_highlights"] = json!([rule]);
+        cfg.validate().unwrap();
+        cfg.settings["custom_highlights"][0]["color"] = json!("orange");
+        assert!(cfg.validate().is_err());
+        cfg.settings["custom_highlights"] = json!(vec![rule; 33]);
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
     fn validate_all_four_files_before_committing() {
         let mut cfg = Shared::default();
         cfg.validate().unwrap();
@@ -623,11 +673,19 @@ mod tests {
         cfg.profiles["profiles"] = json!([profile]);
         cfg.validate().unwrap();
         assert_eq!(cfg.devices()[0]["raw_tcp_http_guard"], true);
+        assert_eq!(cfg.devices()[0]["match"]["usb_location"], Value::Null);
+        assert_eq!(cfg.devices()[0]["local_echo"], false);
+        assert_eq!(cfg.devices()[0]["send_delay_char_ms"], 0);
+        assert_eq!(cfg.devices()[0]["send_delay_line_ms"], 0);
         for (k, v) in [
             ("triggers", json!([{}])),
             ("id", json!("X")),
             ("serial", json!({"baudrate":115200})),
             ("match", json!({"port_fallback":"../COM4"})),
+            ("match", json!({"usb_location":0})),
+            ("local_echo", json!(0)),
+            ("send_delay_char_ms", json!(101)),
+            ("send_delay_line_ms", json!(2001)),
             ("unknown", json!(false)),
             ("permission_policy", json!("public")),
         ] {
@@ -666,13 +724,27 @@ mod tests {
     }
 }
 
-pub fn resolve_profile<'a>(profiles: &'a [Value], port: &str, hwid: &str) -> Option<&'a Value> {
-    let exact = profiles.iter().filter(|p| p["match"]["hwid_exact"] == hwid);
-    if hwid
-        .split_whitespace()
+pub(crate) fn has_serial(hwid: &str) -> bool {
+    hwid.split_whitespace()
         .any(|v| v.strip_prefix("SER=").is_some_and(|s| !s.is_empty()))
-    {
+}
+pub fn resolve_profile<'a>(
+    profiles: &'a [Value],
+    port: &str,
+    hwid: &str,
+    usb_location: Option<&str>,
+) -> Option<&'a Value> {
+    if has_serial(hwid) {
+        let exact = profiles.iter().filter(|p| p["match"]["hwid_exact"] == hwid);
         if let Some(p) = preferred(exact, port) {
+            return Some(p);
+        }
+    }
+    if let Some(location) = usb_location.map(str::trim).filter(|s| !s.is_empty()) {
+        let matches = profiles
+            .iter()
+            .filter(|p| p["match"]["usb_location"] == location);
+        if let Some(p) = preferred(matches, port) {
             return Some(p);
         }
     }
@@ -680,6 +752,7 @@ pub fn resolve_profile<'a>(profiles: &'a [Value], port: &str, hwid: &str) -> Opt
         .split_whitespace()
         .find_map(|s| s.strip_prefix("VID:PID="))
     {
+        let id = id.to_ascii_uppercase();
         if let Some(p) = preferred(
             profiles.iter().filter(|p| p["match"]["vid_pid"] == id),
             port,
@@ -688,9 +761,12 @@ pub fn resolve_profile<'a>(profiles: &'a [Value], port: &str, hwid: &str) -> Opt
         }
     }
     profiles.iter().find(|p| {
-        p["match"]["port_fallback"] == port
-            && p["match"]["hwid_exact"].is_null()
-            && p["match"]["vid_pid"].is_null()
+        p["match"]["port_fallback"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(port))
+            && ["hwid_exact", "usb_location", "vid_pid"]
+                .iter()
+                .all(|&key| p["match"][key].as_str().is_none_or(str::is_empty))
     })
 }
 fn preferred<'a>(matches: impl Iterator<Item = &'a Value>, port: &str) -> Option<&'a Value> {
@@ -725,60 +801,49 @@ pub fn find_profile<'a>(profiles: &'a [Value], key: &str) -> crate::hub::Result<
 }
 pub fn with_profiles(mut devices: Vec<Value>, profiles: &[Value]) -> Vec<Value> {
     for v in &mut devices {
+        v.as_object_mut().unwrap().remove("usb_interface");
         let p = resolve_profile(
             profiles,
             v["port"].as_str().unwrap(),
             v["hwid"].as_str().unwrap(),
+            v["usb_location"].as_str(),
         );
         v["profile"]=json!(p.map(|p|json!({"id":p["id"],"alias":p["alias"],"notes":p["notes"],"baudrate":p["serial"]["baudrate"]})));
     }
     devices
 }
-fn edit(root: &Path, f: impl FnOnce(&mut Shared) -> Result<()>) -> Result<Shared> {
-    let dir = root.join("config");
-    let lock = fs::File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join("migration.lock"))
-        .map_err(err)?;
-    lock.lock().map_err(err)?;
-    let mut cfg = load(root)?;
-    f(&mut cfg)?;
-    cfg.save(&dir)?;
-    Ok(cfg)
-}
 pub fn remember_port(root: &Path, id: &str, port: &str) -> Result<()> {
-    edit(root, |cfg| {
-        if let Some(profile) = cfg.profiles["profiles"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|p| p["id"] == id)
-        {
-            profile["last_seen_port"] = json!(port);
-        }
-        Ok(())
-    })
-    .map(|_| ())
+    let dir = root.join("config");
+    let _lock = lock(&dir)?;
+    let mut cfg = read(&dir)?;
+    cfg.validate()?;
+    if let Some(profile) = cfg.profiles["profiles"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|p| p["id"] == id && p["last_seen_port"] != port)
+    {
+        profile["last_seen_port"] = json!(port);
+        let data = serde_json::to_vec_pretty(&cfg.profiles).map_err(err)?;
+        write_file(&dir.join("profiles.json"), &data).map_err(err)?;
+    }
+    Ok(())
 }
 impl Shared {
     pub fn bundle(&self) -> Value {
         json!({"settings":self.settings,"logging":self.logging,"commands":self.commands["commands"],"profiles":self.profiles["profiles"]})
     }
-}
-pub fn save_section(root: &Path, key: &str, value: Value) -> Result<Shared> {
-    edit(root, |cfg| {
-        match key {
-            "settings" => cfg.settings = value,
-            "logging" => cfg.logging = value,
-            "profiles" => cfg.profiles["profiles"] = value,
-            "commands" => cfg.commands["commands"] = value,
-            _ => return Err("Unknown configuration section".into()),
+    pub fn list_commands(&self, args: &Value) -> crate::hub::Result<Value> {
+        let profile = crate::hub::text(args, "profile_id", Some(""))?;
+        let mut commands = self.commands["commands"].clone();
+        if !profile.is_empty() {
+            commands
+                .as_array_mut()
+                .unwrap()
+                .retain(|cmd| cmd["profile_id"].is_null() || cmd["profile_id"] == profile);
         }
-        Ok(())
-    })
+        Ok(json!({"commands":commands}))
+    }
 }
 #[test]
 fn hardware_priority_and_ambiguous_names() {
@@ -788,24 +853,29 @@ fn hardware_priority_and_ambiguous_names() {
         json!({"id":"fallback","match":{"port_fallback":"COM4"}}),
         json!({"id":"no_serial","alias":"board","match":{"vid_pid":"1234:5678","hwid_exact":generic},"last_seen_port":"COM3"}),
         json!({"id":"same_type","alias":"board","match":{"vid_pid":"1234:5678","port_fallback":"COM4"}}),
+        json!({"id":"location","match":{"usb_location":"Hub 1","port_fallback":"COM9"}}),
         json!({"id":"exact","match":{"hwid_exact":hwid}}),
     ];
     assert_eq!(
-        resolve_profile(&profiles, "COM4", hwid).unwrap()["id"],
+        resolve_profile(&profiles, "COM4", hwid, Some("Hub 1")).unwrap()["id"],
         "exact"
     );
     assert_eq!(
-        resolve_profile(&profiles, "COM4", generic).unwrap()["id"],
+        resolve_profile(&profiles, "COM4", generic, Some("Hub 1")).unwrap()["id"],
+        "location"
+    );
+    assert_eq!(
+        resolve_profile(&profiles, "COM4", generic, None).unwrap()["id"],
         "same_type"
     );
     assert_eq!(
-        resolve_profile(&profiles, "COM3", generic).unwrap()["id"],
+        resolve_profile(&profiles, "COM3", generic, Some(" ")).unwrap()["id"],
         "no_serial"
     );
     assert_eq!(
-        resolve_profile(&profiles, "COM4", "Serial:COM4").unwrap()["id"],
+        resolve_profile(&profiles, "COM4", "Serial:COM4", None).unwrap()["id"],
         "fallback"
     );
-    assert!(resolve_profile(&profiles, "COM9", generic).is_none());
+    assert!(resolve_profile(&profiles, "COM9", generic, None).is_none());
     assert!(find_profile(&profiles, "board").is_err());
 }

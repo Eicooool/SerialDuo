@@ -1,6 +1,6 @@
 [package]
 name = "serialduo"
-version = "3.0.0"
+version = "2.3.0"
 description = "SerialDuo"
 edition = "2021"
 license = "MIT"
@@ -10,7 +10,7 @@ name = "SerialDuo"
 path = "src/main.rs"
 
 [build-dependencies]
-tauri-build = { version = "2", optional = true }
+tauri-build = { version = "2", optional = true, features = [] }
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon", "image-ico"], optional = true }
@@ -20,7 +20,7 @@ tauri-plugin-clipboard-manager = { version = "2", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
-chrono = {version = "0.4", features = ["serde"]}
+chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
 regex = { version = "1", default-features = false, features = ["std", "unicode", "perf-cache", "perf-dfa"] }
 serialport = "4"
@@ -31,7 +31,7 @@ sha2 = "0.11"
 getrandom = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time", "io-util", "io-std", "signal", "process"] }
 tokio-util = { version = "0.7", features = ["rt"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Devices_Communication", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_Security", "Win32_System_Threading", "Win32_System_Console"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Devices_Communication", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_Security", "Win32_System_Threading", "Win32_System_Console", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Properties", "Win32_System_Registry", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(not(windows))'.dependencies]
 encoding_rs = "0.8"

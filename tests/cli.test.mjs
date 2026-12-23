@@ -72,7 +72,8 @@ test('cold commands and migration preserve real v2 settings and both old log fil
 test('test-only loopback, tail raw flush, IPC multiplexing, GUI leases and forced shutdown',opts,async t=>{
   const box=sandbox(t,binary);
   const {cli,command,endpoint}=box;
-  const opened=open(box,'--raw-tcp');
+  assert.throws(()=>open(box,'--raw-tcp'),{status:5,stderr:/PERMISSION_DENIED/});
+  const opened=open(box);
   assert.equal(opened.config.baudrate,115200);
   const hello=JSON.parse(readFileSync(endpoint));
   assert.equal(hello.protocol,2);
@@ -134,15 +135,30 @@ test('MCP strict JSON-RPC, ping and cancellation bypass a blocked execute',opts,
   assert.equal((await peer.call('missing')).error.code,-32601);
   assert.equal((await peer.call('tools/call',{name:'missing'})).error.code,-32602);
   assert.equal((await peer.call('tools/call',{name:'lock_port',arguments:{port,target:'gui'}})).error.code,-32602);
-  for (const [name,args] of [['send',{}],['send_bytes',{base64_data:'!!!!'}],['wait_for',{expect_regex:'['}]]) {
+  for (const [name,args] of [
+    ['send',{}],['send_bytes',{base64_data:'!!!!'}],['wait_for',{expect_regex:'['}],
+    ['send',{text:'bad',char_delay_ms:101}],['send_bytes',{base64_data:'YQ==',line_delay_ms:2001}],
+    ['run_sequence',{steps:[]}],['run_sequence',{steps:[{op:'sleep'}]}],
+    ['run_sequence',{steps:[{op:'send',text:'bad'},{op:'wait_for',pattern:'[',regex:true}]}],
+    ['send',{text:'probe',purpose:''}],['send_bytes',{base64_data:'YQ==',expected_result:'x'.repeat(257)}],
+    ['execute',{text:'probe',expected_result:'a reply'}],['wait_for',{expect:'ok',purpose:'probe'}],
+    ['report_activity',{}],['report_activity',{done:false}],['report_activity',{message:'running',done:true}],
+    ['report_activity',{done:true,ttl_seconds:10}],['report_activity',{message:'running',ttl_seconds:4}],
+    ['annotate_log',{seq:0,boot_id:1,quote:'line',label:'note'}],['report_finding',{label:'missing note'}],
+  ]) {
     assert.equal((await peer.call('tools/call',{name,arguments:{port,...args}})).error.code,-32602);
   }
   const parse=JSON.parse(box.run(box.cli,['mcp'],'{\n'));
   assert.equal(parse.error.code,-32700);
   const frames=box.run(box.cli,['mcp'],'x'.repeat(4*1024*1024)+'\n{"jsonrpc":"2.0","id":1,"method":"ping"}\n{');
   assert.deepEqual(frames.trim().split('\n').map(s=>JSON.parse(s).error?.code??0),[-32700,0,-32700]);
-  const op=peer.request('tools/call',{name:'execute',arguments:{port,text:'probe',expect:'no reply',timeout:30}});
+  const intent={purpose:'Test cancellation',expected_result:'No matching reply'};
+  const op=peer.request('tools/call',{name:'execute',arguments:{port,text:'probe',expect:'no reply',timeout:30,...intent}});
   await until(()=>box.command('status',port).active_executions.length===1);
+  const [active]=(await peer.tool('port_status',{port})).structuredContent.active_executions;
+  assert.equal(active.op,'execute');
+  assert.equal(active.purpose,intent.purpose);
+  assert.equal(active.expected_result,intent.expected_result);
   const times=[];
   for (let i=0;i<8;i++){
     const start=performance.now();
@@ -176,6 +192,11 @@ test('junctions under the log directory are rejected before writing',opts,async 
 
 const hwid='USB VID:PID=0000:FFFF SER=LOOP';
 const alias='Loop board';
+function allowLoopbackControls(box) {
+  box.command('migrate');
+  const path=join(box.home,'config/settings.json');
+  writeFileSync(path,JSON.stringify({...JSON.parse(readFileSync(path)),approve_hardware_controls:false}));
+}
 function configure(box,overrides={}) {
   box.command('migrate');
   const prefs=join(box.home,'config');
@@ -188,7 +209,8 @@ function configure(box,overrides={}) {
 test('CLI complete lifecycle, scoped locks, raw bytes, wrap cleanup, boot comparison and streaming export',{timeout:60000},async t=>{
   const box=sandbox(t,binary);
   const {command,cli,run,child}=box;
-  configure(box);
+  allowLoopbackControls(box);
+  configure(box,{raw_tcp:true});
   assert.equal(command('profiles','show',alias).id,'loop');
   assert.equal(command('profiles','list').profiles[0].alias,alias);
   assert.equal(command('ports').available.find(d=>d.port===port).profile.baudrate,1500000);
@@ -282,19 +304,43 @@ function validateShape(schema,value,path) {
   }
 }
 
-test('MCP runtime outputs for all 22 tools, seven resources, profile triggers, captures and HWID recovery',{timeout:60000},async t=>{
+test('MCP runtime outputs for all 26 tools, nine resources, prompts, profile triggers, captures and HWID recovery',{timeout:60000},async t=>{
   const box=sandbox(t,binary);
   const {command,cli,run}=box;
-  configure(box,{triggers:[{id:'panic',name:'Board failure',pattern:'PANIC [0-9]+',regex:true,severity:'error',auto_marker:true,auto_incident:true}]});
+  allowLoopbackControls(box);
+  configure(box,{raw_tcp:true,triggers:[{id:'panic',name:'Board failure',pattern:'PANIC [0-9]+',regex:true,severity:'error',auto_marker:true,auto_incident:true}]});
   const peer=mcp(box);
   for (const version of ['2024-11-05','2025-03-26','2025-06-18','2025-11-25']) {
     const hello=(await peer.call('initialize',{protocolVersion:version,clientInfo:{name:'Codex',version:'1'}})).result;
     assert.equal(hello.protocolVersion,version);
     assert.deepEqual(hello.capabilities.resources,{subscribe:false,listChanged:true});
+    assert.deepEqual(hello.capabilities.prompts,{listChanged:false});
   }
+  const prompts=(await peer.call('prompts/list')).result.prompts;
+  assert.deepEqual(prompts.map(p=>p.name),['diagnose_boot_failure','uboot_break_and_inspect','analyze_incident']);
+  for(const p of prompts){
+    const args={[p.arguments[0].name]:p.name==='analyze_incident'?'latest':port};
+    const {result}=await peer.call('prompts/get',{name:p.name,arguments:args});
+    assert.equal(result.messages[0].role,'user');
+    assert(result.messages[0].content.text.includes(Object.values(args)[0]));
+  }
+  assert.equal((await peer.call('prompts/get',{name:'unknown'})).error.code,-32602);
+  assert(!existsSync(box.endpoint));
   const tools=(await peer.call('tools/list')).result.tools;
-  assert.equal(tools.length,22);
-  const codes=tools.find(t=>t.name==='port_status').outputSchema.properties.error.properties.code.enum;
+  assert.equal(tools.length,26);
+  for(const name of ['report_activity','annotate_log','report_finding']){
+    const {annotations,inputSchema}=tools.find(t=>t.name===name);
+    assert.equal(annotations.destructiveHint,false);
+    assert.equal(annotations.readOnlyHint,false);
+    assert(inputSchema.required.includes('port'));
+    assert.equal(inputSchema.properties.expected_epoch.type,'string');
+  }
+  const statusSchema=tools.find(t=>t.name==='port_status').outputSchema;
+  assert(!statusSchema.required.includes('ai_activities'));
+  for(const key of ['op','purpose','expected_result']){
+    assert(!statusSchema.properties.active_executions.items.required.includes(key));
+  }
+  const codes=statusSchema.properties.error.properties.code.enum;
   assert.equal(new Set(codes).size,25);
   assert(codes.includes('PARTIAL_WRITE') && codes.includes('HWID_MISMATCH'));
   const validated=new Set();
@@ -310,8 +356,8 @@ test('MCP runtime outputs for all 22 tools, seven resources, profile triggers, c
   };
   const resources=(await peer.call('resources/list')).result.resources;
   const templates=(await peer.call('resources/templates/list')).result.resourceTemplates;
-  assert.equal(resources.length,3);
-  assert.equal(templates.length,4);
+  assert.equal(resources.length,4);
+  assert.equal(templates.length,5);
   const resource=async(path,mime='application/json')=>{
     const uri='serialduo://'+path;
     const reply=await peer.call('resources/read',{uri});
@@ -322,9 +368,11 @@ test('MCP runtime outputs for all 22 tools, seven resources, profile triggers, c
     return mime==='application/json'?JSON.parse(data.text):data.text;
   };
   const listed=await tool('list_ports');
+  assert(Array.isArray((await resource('commands')).commands));
   assert.equal(listed.available.find(d=>d.port===port).profile.alias,alias);
   assert.equal((await resource('profiles')).profiles[0].id,'loop');
   const opened=await tool('open_port',{hwid,raw_tcp:true});
+  await until(()=>peer.notifications.find(n=>n.method==='notifications/resources/list_changed'));
   assert.equal(opened.port,port);
   assert.equal(opened.config.baudrate,1500000);
   assert.equal(opened.created,true);
@@ -336,14 +384,27 @@ test('MCP runtime outputs for all 22 tools, seven resources, profile triggers, c
   await stream.call(1,'subscribe',{events:['trigger'],ports:[port]});
   const lock=await tool('lock_port',{ttl_seconds:20});
   assert(lock.expires_at_ms>Date.now());
-  assert.equal((await tool('send',{text:'',newline:'\r'})).written,1);
-  await tool('send_bytes',{base64_data:Buffer.from('\x1b[32mtest\x1b[m\n').toString('base64')});
+  const intent={purpose:'Check serial loopback',expected_result:'The transmitted data is echoed'};
+  assert.equal((await tool('send',{text:'',newline:'\r',...intent})).written,1);
+  await tool('send_bytes',{base64_data:Buffer.from('\x1b[32mtest\x1b[m\n').toString('base64'),...intent});
   const page=await tool('read_output',{wait_seconds:1});
   assert(!('base64' in page));
   assert.match(page.text,/test/);
   assert(!page.text.includes('\x1b'));
   assert.equal((await tool('unlock_port')).write_lock,null);
-  const execution=await tool('execute',{text:'hello 123',expect_regex:'hello [0-9]+',ignore_echo:false,exclusive:true});
+  const sequence=await tool('run_sequence',{expected_epoch:opened.epoch,exclusive:true,steps:[
+    {op:'send',text:'PLOT:temp=42.25',newline:'\r\n'},
+    {op:'wait_for',pattern:'temp=42\\.25',regex:true,timeout_ms:1000},
+  ]});
+  assert.equal(sequence.completed,true);
+  assert.equal(sequence.steps_run,2);
+  assert.equal(sequence.results[1].outcome,'matched');
+  assert.equal((await resource('port/'+port+'/plot')).series[0].last,42.25);
+  const tail=await tool('read_output',{tail_lines:1,include_spans:true,include_line_meta:true});
+  assert.equal(tail.lines[0].text,'PLOT:temp=42.25');
+  assert(tail.spans[0].seq>0);
+  assert.equal(tail.lines[0].seq,tail.spans[0].seq);
+  const execution=await tool('execute',{text:'hello 123',expect_regex:'hello [0-9]+',ignore_echo:false,exclusive:true,...intent});
   assert.equal(execution.outcome,'matched');
   assert(!('base64' in execution));
   const sent=await tool('control_lines',{preset:'esp32_bootloader'});
@@ -390,12 +451,34 @@ test('MCP runtime outputs for all 22 tools, seven resources, profile triggers, c
   assert.equal(screen.trailing_line,'login: ');
   assert.match(await resource('port/'+encoded+'/screen','text/plain'),/login: /);
   assert((await tool('diff_boots')).new_errors.includes('PANIC 17'));
+  const prior=await tool('port_status');
+  const expected_epoch=prior.epoch;
+  const message='Checking the latest boot log';
+  assert.equal((await peer.tool('report_activity',{port,message,expected_epoch:'stale'})).structuredContent.error.code,'EPOCH_MISMATCH');
+  assert.deepEqual(await tool('report_activity',{message,expected_epoch}),{port,active:true});
+  assert((await tool('list_ports')).open[0].ai_activities.some(a=>a.message===message && a.client_name==='Codex'));
+  assert.deepEqual(await tool('report_activity',{done:true,expected_epoch}),{port,active:false});
+  assert.deepEqual((await tool('port_status')).ai_activities,[]);
+  const [rx]=(await tool('search_history',{kinds:['rx'],keyword:'needle 42'})).lines;
+  assert.equal(rx.text,'needle 42');
+  const annotation=await tool('annotate_log',{seq:rx.seq,boot_id:rx.boot_id,quote:rx.text,label:'Loopback evidence',expected_epoch});
+  const finding=await tool('report_finding',{label:'Panic line detected',note:'The loopback echoed PANIC 17.',severity:'warn',expected_epoch});
+  for(const result of [annotation,finding]){
+    assert.equal(result.port,port);
+    assert.equal(result.incident_id,null);
+    assert.equal(result.incident_resource_uri,null);
+  }
+  const after=await tool('port_status');
+  assert.equal(after.write_sequence,prior.write_sequence);
+  assert.equal(after.tx_bytes,prior.tx_bytes);
   const marker=await tool('add_marker',{label:'Manual incident',severity:'warn',create_incident:true});
   assert.equal((await resource('incidents')).incidents[0].incident_id,marker.incident_id);
   assert.match(await resource('incidents/latest','text/markdown'),/Manual incident/);
   const history=await tool('search_history',{kinds:['marker'],before:null});
   assert(history.lines.some(l=>l.meta.label==='Board failure'));
   assert(history.lines.some(l=>l.meta.label==='Manual incident'));
+  assert(history.lines.some(l=>l.seq===annotation.seq && l.meta.label==='Loopback evidence'));
+  assert(history.lines.some(l=>l.seq===finding.seq && l.meta.label==='Panic line detected'));
   const path=join(box.home,'logs',port,'incidents',marker.incident_id+'.json');
   const incident=JSON.parse(readFileSync(path));
   assert.equal(incident.recent_timeline.length,200);
@@ -406,6 +489,7 @@ test('MCP runtime outputs for all 22 tools, seven resources, profile triggers, c
   assert.deepEqual(command('captures','prune',port,'--keep','0').removed,[capture_id]);
   assert.equal((await peer.tool('read_capture',{port,capture_id})).structuredContent.error.code,'CAPTURE_NOT_FOUND');
   assert.equal((await tool('close_port',{expected_epoch:opened.epoch})).closed,port);
+  assert.equal((await peer.tool('report_activity',{port,message})).structuredContent.error.code,'PORT_NOT_OPEN');
   assert.deepEqual([...validated].sort(),tools.map(t=>t.name).sort());
   stream.socket.destroy();
   await peer.close();
@@ -461,6 +545,7 @@ test('IPC write approval, forced takeover and per-session cancellation',{timeout
 
 test('MCP progress uses received bytes, TTL and suspend timeout warn without reopening',{timeout:40000},async t=>{
   const box=sandbox(t,binary);
+  allowLoopbackControls(box);
   open(box);
   const peer=mcp(box);
   await peer.init();
@@ -489,6 +574,7 @@ test('MCP progress uses received bytes, TTL and suspend timeout warn without reo
 
 test('Windows Ctrl+C restores a wrapped port on a private console',{timeout:30000,skip:process.platform!=='win32'},t=>{
   const box=sandbox(t,binary);
+  allowLoopbackControls(box);
   const before=open(box);
   box.run('python.exe',['tests/ctrl_c.py',box.cli,port]);
   const after=box.command('status',port);
@@ -501,6 +587,8 @@ test('Windows Ctrl+C restores a wrapped port on a private console',{timeout:3000
 test('Telnet and raw TCP retain connections and byte rules over suspend and resume',opts,async t=>{
   const {createConnection}=await import('node:net');
   const box=sandbox(t,binary);
+  allowLoopbackControls(box);
+  configure(box,{raw_tcp:true});
   const state=open(box,'--raw-tcp');
   box.command('send',port,'history');
   await until(()=>box.command('status',port).rx_bytes===7);
@@ -589,6 +677,45 @@ test('the IPC limit rejects 129 and immediately reuses released slots',opts,asyn
     assert.equal((await active.call(1,'list_ports')).ok.mcp_clients.length,1);
   }finally{
     for(const p of peers) p.socket.destroy();
+  }
+});
+
+test('GUI bundle, exclusive writes, offline incidents and MCP config notifications share one daemon',opts,async t=>{
+  const box=sandbox(t,binary);
+  const opened=open(box);
+  const gui=await channel(box.endpoint);
+  const peer=mcp(box);
+  try {
+    await peer.init();
+    await peer.tool('list_ports');
+    const original=(await gui.call(1,'get_config_bundle')).ok;
+    assert.equal(original.settings.approve_hardware_controls,true);
+    const profile={id:'loop',alias,match:{hwid_exact:hwid},serial:opened.config,last_seen_port:port};
+    const command={id:'status',name:'Status',payload:'status',format:'text',newline:'\r',profile_id:profile.id,send_immediately:false,delay_ms:0,tags:[]};
+    assert.deepEqual((await gui.call(2,'save_config_bundle',{profiles:[profile],commands:[command]})).ok,{saved:true});
+    await until(()=>peer.notifications.some(n=>n.method==='notifications/resources/list_changed'));
+    assert.equal((await gui.call(3,'save_config_bundle',{profiles:[]})).error.code,'INVALID_PARAMS');
+    assert.equal((await gui.call(4,'list_commands',{profile_id:'loop'})).ok.commands[0].profile_id,'loop');
+    const policy=(await gui.call(5,'set_permission_policy',{port,policy:'exclusive'})).ok;
+    assert.equal(policy.write_lock,'gui');
+    assert.equal((await gui.call(6,'send',{port,text:'offline evidence\n'})).ok.written,17);
+    assert.equal((await peer.tool('send',{port,text:'blocked'})).structuredContent.error.code,'WRITE_LOCKED');
+    assert.equal((await gui.call(7,'set_permission_policy',{port,policy:'shared'})).ok.write_lock,null);
+    assert.equal((await peer.tool('suspend_port',{port,reason:'test'})).structuredContent.error.code,'APPROVAL_DENIED');
+    assert.equal((await gui.call(8,'read_output',{port,wait_seconds:1})).ok.text,'offline evidence\n');
+    assert.equal((await gui.call(9,'close_port',{port})).ok.closed,port);
+    const incident=(await gui.call(10,'create_incident_bundle',{port,label:'offline'})).ok;
+    assert.match(incident.markdown,/offline evidence/);
+    assert.equal(incident.profile_alias,alias);
+    const {incident_id}=incident;
+    assert.equal((await gui.call(11,'delete_incident',{port,incident_id})).ok.deleted,incident_id);
+    assert.deepEqual((await gui.call(12,'delete_profile',{profile_id:'loop'})).ok,{deleted:'loop',affected_commands:1});
+    const final=(await gui.call(13,'get_config_bundle')).ok;
+    assert.deepEqual(final.profiles,[]);
+    assert.deepEqual(final.commands,[{...command,profile_id:null}]);
+  } finally {
+    gui.socket.destroy();
+    await peer.close();
   }
 });
 

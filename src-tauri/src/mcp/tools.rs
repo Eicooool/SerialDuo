@@ -80,8 +80,11 @@ pub(super) static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
         object(
             json!({"exec_id":string,"owner":string,"client_name":string,"command_preview":string,"started_at_ms":count}),
         ),
-        json!({"expect_summary":nullable}),
+        json!({"expect_summary":nullable,"op":{"type":"string","enum":["execute","wait_for","run_sequence"]},
+            "purpose":nullable,"expected_result":nullable}),
     );
+    let activity =
+        object(json!({"owner":string,"client_name":string,"message":string,"expires_at_ms":count}));
     let managed = json!({"port":string,"connected":flag,"suspended":flag,"epoch":string,"config":config,"profile_alias":nullable,
         "permission_policy":policy,"telnet":nullable,"raw_tcp":nullable,"cursor_end":string});
     let status = object(extend(
@@ -92,12 +95,18 @@ pub(super) static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
         "write_in_progress":flag,"active_executions":array(active),"terminal_clients":count,"clients":array(client.clone()),
         "log_path":string,"journal_dropped_events":count,"journal_error":error,"recent_alerts":object(json!({"errors":count,"warnings":count,"reboots":count}))}),
     ));
+    let read_activity = object(json!({"owner":string,"client_name":string,
+        "op":{"type":"string","enum":["read_output","search_history"]}}));
+    let status = optional(
+        status,
+        json!({"ai_activities":array(activity),"ai_reads":array(read_activity),"usb_location":nullable}),
+    );
     let mut profile = object(json!({"id":string,"alias":string,"notes":string,"baudrate":count}));
     profile["type"] = json!(["object", "null"]);
     let inventory = object(
         json!({"protocol":{"const":2},"instance_id":string,"version":string,"log_directory":string,
         "default_log_directory":string,"log_capacity_mib":count,"open":array(status.clone()),"mcp_clients":array(client),
-        "available":array(object(json!({"port":string,"description":string,"hwid":string,"profile":profile})))}),
+        "available":array(optional(object(json!({"port":string,"description":string,"hwid":string,"profile":profile})),json!({"usb_location":nullable})))}),
     );
     let lock = object(
         json!({"port":string,"input_mode":mode,"write_lock":nullable,"expires_at_ms":maybe_int,"connected":flag}),
@@ -109,7 +118,9 @@ pub(super) static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
             json!({"port":string,"text":string,"cursor":string,"bytes_lost":count,"has_more":flag,"connected":flag,
         "suspended":flag,"first_ts_ms":maybe_int,"last_ts_ms":maybe_int,"error":error}),
         ),
-        json!({"base64":string}),
+        json!({"base64":string,
+            "spans":array(object(json!({"offset":count,"len":count,"seq":count,"ts_ms":count,"boot_id":count}))),
+            "lines":array(object(json!({"seq":count,"boot_id":count,"ts_ms":count,"text":string})))}),
     );
     let line = object(
         json!({"seq":count,"boot_id":count,"time":string,"ts_ms":{"type":"integer"},"kind":string,"source":string,
@@ -186,9 +197,18 @@ pub(super) static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
                 .map(|k| json!({"required":[k]}))
                 .collect::<Vec<_>>());
         }
+        if name == "report_activity" {
+            input["anyOf"] = json!([
+                {"required":["message"],"additionalProperties":false,
+                    "properties":{"port":{},"expected_epoch":{},"message":{},"ttl_seconds":{}}},
+                {"required":["done"],"additionalProperties":false,
+                    "properties":{"port":{},"expected_epoch":{},"done":{}}}
+            ]);
+        }
+        let report = matches!(name, "report_activity" | "annotate_log" | "report_finding");
         tools.push(json!({"name":name,"title":name.replace('_'," "),"description":description,
-            "annotations":{"readOnlyHint":read_only,"destructiveHint":!read_only && name!="add_marker",
-                "idempotentHint":read_only || matches!(name,"lock_port"|"unlock_port"),"openWorldHint":!read_only},
+            "annotations":{"readOnlyHint":read_only,"destructiveHint":!read_only && !report && name!="add_marker",
+                "idempotentHint":read_only || matches!(name,"lock_port"|"unlock_port"),"openWorldHint":!read_only && !report},
             "inputSchema":input,"outputSchema":output}));
     };
     let serial = config["properties"].clone();
@@ -212,14 +232,15 @@ pub(super) static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
     );
     add(
         "port_status",
-        "Inspect hardware settings, client identities, locks and live cursors.",
+        "Inspect hardware settings, clients, locks, live cursors, active operations and reported AI activity.",
         json!({}),
         &[],
         status,
     );
     add("read_output","Read a live buffer page. Continue with cursor, check bytes_lost, and request Base64 for exact bytes.",
         extend(decode.clone(),json!({"cursor":nullable,"max_bytes":range(1,65536,16384),"wait_seconds":{"type":"number","minimum":0,"maximum":30,"default":0},
-            "idle_ms":range(0,5000,0),"align_utf8":yes})),&[],read);
+            "idle_ms":range(0,5000,0),"align_utf8":yes,"include_spans":no,"include_line_meta":no,
+            "tail_lines":{"type":"integer","minimum":1,"maximum":10000,"description":"Start at the last N live lines, subject to the page size."}})),&[],read);
     add(
         "search_history",
         "Search saved logs, including closed ports. Pass before unchanged for older pages.",
@@ -227,12 +248,24 @@ pub(super) static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
         &[],
         history,
     );
+    let write_fields = json!({
+        "expected_epoch":epoch,
+        "purpose":{"type":"string","minLength":1,"maxLength":256,"description":"Explain the reason for this write to people sharing the port."},
+        "expected_result":{"type":"string","minLength":1,"maxLength":256,"description":"Describe what you expect to observe. This prediction does not control matching or verify success."}
+    });
+    let paced = extend(
+        write_fields.clone(),
+        json!({"char_delay_ms":range(0,100,0),"line_delay_ms":range(0,2000,0)}),
+    );
     add("send","Write text and optional line ending once. Enter can execute pending input. Never retry uncertain writes.",
-        json!({"text":{"type":"string","maxLength":65536,"default":""},"newline":{"enum":["","\r","\n","\r\n"],"default":""},"encoding":encoding,"expected_epoch":epoch}),&[],written.clone());
+        extend(paced.clone(),json!({"text":{"type":"string","maxLength":65536,"default":""},"newline":{"enum":["","\r","\n","\r\n"],"default":""},"encoding":encoding})),&[],written.clone());
     add(
         "send_bytes",
         "Write exact Base64-decoded bytes once. No line ending is added.",
-        json!({"base64_data":{"type":"string","minLength":4,"maxLength":87384,"contentEncoding":"base64"},"expected_epoch":epoch}),
+        extend(
+            paced,
+            json!({"base64_data":{"type":"string","minLength":4,"maxLength":87384,"contentEncoding":"base64"}}),
+        ),
         &["base64_data"],
         written,
     );
@@ -245,9 +278,9 @@ pub(super) static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
         "timeout":{"type":"number","minimum":0.1,"maximum":120,"default":15}}),
     );
     add("execute","Write once and watch for a literal, regex, any marker or idle gap. Device echo is ignored by default. A match does not prove execution. Never retry automatically.",
-        extend(wait.clone(),json!({"text":{"type":"string","maxLength":65536},"newline":{"enum":["","\r","\n","\r\n"],"default":"\r"},
+        extend(extend(wait.clone(),write_fields.clone()),json!({"text":{"type":"string","maxLength":65536},"newline":{"enum":["","\r","\n","\r\n"],"default":"\r"},
             "timeout":{"type":"number","minimum":0.1,"maximum":120,"default":10},"ignore_echo":yes,
-            "exclusive":no,"expected_epoch":epoch})),&["text"],outcome.clone());
+            "exclusive":no})),&["text"],outcome.clone());
     add(
         "lock_port",
         "Reserve writes for this session. Other sessions can still read.",
@@ -353,9 +386,59 @@ pub(super) static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
     add("diff_boots","Compare RX across boot cycles. Defaults to the preceding and current boots, ignoring kernel timestamps.",
         json!({"boot_a":count,"boot_b":count,"ignore_timestamps":yes,"strip_ansi":yes,"max_diffs":range(1,200,80),"encoding":encoding}),&[],
         object(json!({"port":string,"boot_a":count,"boot_b":count,"lines_a":count,"lines_b":count,"new_errors":array(string.clone()),"diffs":array(diff),"truncated":flag})));
+    let marker = object(
+        json!({"port":string,"seq":count,"boot_id":count,"ts_ms":count,
+        "incident_id":nullable,"incident_resource_uri":nullable}),
+    );
+    let severity = json!({"type":"string","enum":["info","warn","error"],"default":"info"});
     add("add_marker","Bookmark the shared journal without writing serial data. Optionally create an incident resource.",
         json!({"label":{"type":"string","minLength":1,"maxLength":64},"note":{"type":"string","maxLength":512},
-        "severity":{"type":"string","enum":["info","warn","error"],"default":"info"},"create_incident":no}),&["label"],
-        object(json!({"port":string,"seq":count,"boot_id":count,"ts_ms":count,"incident_id":nullable,"incident_resource_uri":nullable})));
+        "severity":severity,"create_incident":no}),&["label"],marker.clone());
+    add(
+        "report_activity",
+        "Share a brief status for this session on an open port. It expires automatically. Pass done=true without message or TTL to clear it. Sends no serial input.",
+        json!({"message":{"type":"string","minLength":1,"maxLength":160,"description":"What you are doing now and why."},
+            "ttl_seconds":range(5,300,60),"done":{"type":"boolean","const":true},"expected_epoch":epoch}),
+        &[],
+        object(json!({"port":string,"active":flag})),
+    );
+    let finding = json!({
+        "label":{"type":"string","minLength":1,"maxLength":120,"description":"A concise summary of the observation."},
+        "note":{"type":"string","minLength":1,"maxLength":1024,"description":"Explain the evidence, impact and any uncertainty."},
+        "severity":severity,"expected_epoch":epoch
+    });
+    let positive = json!({"type":"integer","minimum":1});
+    add(
+        "annotate_log",
+        "Annotate one RX line on an open port. Copy seq, boot_id and a unique excerpt from the same search_history result using UTF-8 and strip_ansi=true. Sends no serial input.",
+        extend(finding.clone(), json!({"seq":positive,"boot_id":positive,
+            "quote":{"type":"string","minLength":1,"maxLength":240,"description":"A verbatim substring that uniquely identifies the RX line."}})),
+        &["seq", "boot_id", "quote", "label"],
+        marker.clone(),
+    );
+    add(
+        "report_finding",
+        "Save an important finding in the shared journal of an open port. Cite the evidence and distinguish observations from hypotheses. Use annotate_log for a specific RX line. Sends no serial input.",
+        finding,
+        &["label", "note"],
+        marker,
+    );
+    let mut control = optional(
+        object(json!({"op":{"const":"control_lines"}})),
+        json!({"dtr":flag,"rts":flag,"preset":{"enum":["esp32_reset","esp32_bootloader","stm32_reset","dtr_reset","rts_reset"]}}),
+    );
+    control["anyOf"] = json!([{"required":["dtr"]},{"required":["rts"]},{"required":["preset"]}]);
+    let step = json!({"type":"object","anyOf":[
+        optional(object(json!({"op":{"const":"send"}})), json!({"text":{"type":"string","maxLength":65536},
+            "newline":{"enum":["","\r","\n","\r\n"],"default":"\r"},"repeat":range(1,256,1),"delay_ms":range(0,120000,0)})),
+        optional(object(json!({"op":{"const":"wait_for"},"pattern":pattern})), json!({"regex":no,"timeout_ms":range(1,120000,3000)})),
+        control,
+        optional(object(json!({"op":{"const":"send_break"}})),json!({"duration_ms":range(50,2000,250)})),
+        object(json!({"op":{"const":"sleep"},"duration_ms":{"type":"integer","minimum":1,"maximum":120000}}))
+    ]});
+    add("run_sequence","Run ordered serial steps without interleaved writes. Check the target and approval first. Timeout stops remaining steps and cannot undo prior writes. Never retry automatically.",
+        extend(write_fields,json!({"steps":{"type":"array","minItems":1,"maxItems":32,"items":step},
+            "exclusive":no,"timeout":{"type":"number","minimum":0.1,"maximum":120,"default":15}})),&["steps"],
+        object(json!({"port":string,"completed":flag,"steps_run":count,"results":array(json!({"type":"object"})),"cursor_end":string})));
     tools
 });

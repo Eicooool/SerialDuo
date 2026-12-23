@@ -1,14 +1,16 @@
 # Contributing
 
-Thanks for your interest in SerialDuo.
+Thanks for your interest in SerialDuo. See the [development guide](docs/DEVELOPMENT.md) for the build requirements, integration tests and packaging steps.
 
-- **Bugs and ideas**: open an issue. Include your SerialDuo version, package type (installer/portable/source), and device/port settings. Strip credentials and private data from any logs you attach.
-- **Pull requests**: keep changes focused. Run the test suite before submitting:
+- For bug reports, include the SerialDuo version, package type, device and serial settings. Strip credentials and private data from any logs you attach.
+- Keep pull requests focused. From a clean checkout, build the frontend before testing the embedded desktop.
 
   ```powershell
+  npm ci
   npm test
-  cargo test --locked --release --features custom-protocol --manifest-path src-tauri/Cargo.toml
+  npm run build
+  cargo test --locked --no-default-features --manifest-path src-tauri/Cargo.toml
+  cargo test --locked --features custom-protocol --manifest-path src-tauri/Cargo.toml
   ```
 
-- **Docs**: user-facing text exists in English (`README.md`) and Simplified Chinese (`README.zh-CN.md`); please update both when you change one.
-- Build requirements are listed in the README's "Build from source" section.
+- Keep the [English](README.md) and [Simplified Chinese](README.zh-CN.md) guides in sync. Both ship in the portable ZIPs.

@@ -25,6 +25,7 @@
             "additionalProperties": false,
             "properties": {
               "hwid_exact": { "type": ["string", "null"], "default": null },
+              "usb_location": { "type": ["string", "null"], "default": null },
               "vid_pid": { "type": ["string", "null"], "pattern": "^[0-9A-F]{4}:[0-9A-F]{4}$", "default": null },
               "port_fallback": { "type": ["string", "null"], "pattern": "^COM[1-9][0-9]{0,4}$", "default": null }
             }
@@ -45,6 +46,9 @@
           },
           "encoding": { "type": "string", "enum": ["utf-8", "gb18030", "latin-1"], "default": "utf-8" },
           "line_ending": { "type": "string", "enum": ["", "\r", "\n", "\r\n"], "default": "\r" },
+          "local_echo": { "type": "boolean", "default": false },
+          "send_delay_char_ms": { "type": "integer", "minimum": 0, "maximum": 100, "default": 0 },
+          "send_delay_line_ms": { "type": "integer", "minimum": 0, "maximum": 2000, "default": 0 },
           "prompt_regex": { "type": ["string", "null"], "maxLength": 256, "default": null },
           "highlight_preset": {
             "type": "string",
