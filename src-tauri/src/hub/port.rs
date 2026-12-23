@@ -406,8 +406,9 @@ impl Port {
     fn disconnect(&self, s: &mut State, reason: impl std::fmt::Display) {
         s.error = Some(ErrorPayload::io(&self.name, reason));
         self.record(s, Kind::Disconnect, &[], "", Some(json!({"error":s.error})));
-        s.stop();
+        // Mark the disconnect before interrupting executions so they can drain buffered RX.
         self.stopped.cancel();
+        s.stop();
         self.changed_state(s);
     }
     fn receive(&self, device: Arc<dyn Device>) {
