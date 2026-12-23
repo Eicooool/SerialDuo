@@ -969,18 +969,20 @@ if (existsSync(oldArchive)) test('Tauri refuses a busy v1 service and upgrades i
       writeFileSync(box.endpoint,original);
       busy.close();
     }
-    const {wait,click,call,errors}=ui;
+    const {wait,click,clickTool,call,errors}=ui;
     await click('dialog .accent');
     await wait('document.querySelector("dialog .dialog-warn-box")?.textContent.includes("v1 → v2")');
     assert.equal(JSON.parse(readFileSync(box.endpoint)).protocol,1);
     await wait(`document.querySelector("dialog .accent")?.textContent.includes("v${version}")`);
     await click('dialog .accent');
-    await wait('document.querySelector(".hub-service-status").dataset.online==="true"');
+    await wait('document.querySelector(".hub-service-status")?.dataset.online==="true"');
     assert.equal(JSON.parse(readFileSync(box.endpoint)).protocol,2);
-    await click('.hub-rail-toggle');
-    await wait('!!document.querySelector(".hub-rail")');
-    await click('.hub-bell-btn');
-    await wait('document.querySelector(".notice-drawer")?.innerText.includes("已保留自动重连偏好")');
+    await click('.term-info .hub-service-status');
+    await clickTool('设备画像管理中心','.hub-popup');
+    await clickTool('Migrated','.pm-list');
+    await wait('document.querySelector(".pm-item.is-active strong")?.textContent==="Migrated"');
+    assert(await ui.run(`Array.from(document.querySelectorAll('.pm-toggles label'))
+      .some(label=>label.textContent.includes('自动重连') && label.querySelector('input').checked)`));
     const bundle=await call('get_config_bundle');
     assert.equal(bundle.settings.version,3);
     assert(bundle.profiles.some(p=>p.auto_reconnect && p.alias==='Migrated'));
