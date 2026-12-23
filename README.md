@@ -21,13 +21,13 @@ Keep the serial port open in SerialDuo while Codex reads the same output over MC
 
 ## Quick start
 
-Download [SerialDuo 2.3.0 for Windows x64](https://github.com/Eicooool/SerialDuo/releases/tag/v2.3.0) or [build from source](#build-from-source). If you use 2.2.x or earlier, read [Exit and update](#exit-and-update) before upgrading.
+Download [SerialDuo 2.3.1 for Windows x64](https://github.com/Eicooool/SerialDuo/releases/tag/v2.3.1) or [build from source](#build-from-source). If you use 2.2.x or earlier, read [Exit and update](#exit-and-update) before upgrading.
 
-| For | 2.3.0 package | Getting started |
+| For | 2.3.1 package | Getting started |
 | --- | --- | --- |
-| Everyday desktop use | `SerialDuo_2.3.0_x64-setup.exe` | Install and launch from the Start menu |
-| A desktop and scripts in one folder | `SerialDuo-2.3.0-windows-x64.zip` | Extract and run `SerialDuo.exe`. The CLI and MCP executables are alongside it |
-| Scripts and headless machines | `serialduo-cli-2.3.0-windows-x64.zip` | Extract and run `serialduo-cli.exe --help` |
+| Everyday desktop use | `SerialDuo_2.3.1_x64-setup.exe` | Install and launch from the Start menu |
+| A desktop and scripts in one folder | `SerialDuo-2.3.1-windows-x64.zip` | Extract and run `SerialDuo.exe`. The CLI and MCP executables are alongside it |
+| Scripts and headless machines | `serialduo-cli-2.3.1-windows-x64.zip` | Extract and run `serialduo-cli.exe --help` |
 | An MCPB host | `serialduo-mcp-win32.mcpb` | Import the bundle in your client. It includes `server/serialduo-mcp.exe` |
 
 The desktop needs the WebView2 Runtime. The standalone CLI and MCP server run without it. Portable and installed copies share user data by default. See [Logs and settings](#logs-and-settings) to keep data beside the executable.
@@ -196,7 +196,7 @@ serialduo://incidents/{incident_id}
 The service can continue recording after a window or MCP session closes. A service started by the CLI or MCP exits after 600 idle seconds by default when no desktop is connected and no ports are managed. A service launched by the desktop or with plain `serve` stays up by default.
 
 - **Updating 2.3.x** — Check `status` and coordinate with other users. Close each port with `close COM6`, run `stop`, then exit the desktop and MCP clients before replacing the files. `stop --force` interrupts all sessions.
-- **Upgrading from 2.2.x or earlier** — Close ports in the old version and exit the old clients. SerialDuo 2.3.0 uses IPC v2 and cannot reuse the older service protocol. To migrate portable settings, place the new executable beside the old `config\` folder before first launch. SerialDuo does not scan other extraction folders. You can run these commands before opening the window.
+- **Upgrading from 2.2.x or earlier** — Close ports in the old version and exit the old clients. SerialDuo 2.3.x uses IPC v2 and cannot reuse the older service protocol. To migrate portable settings, place the new executable beside the old `config\` folder before first launch. SerialDuo does not scan other extraction folders. You can run these commands before opening the window.
 
 ```powershell
 .\serialduo-cli.exe stop --legacy

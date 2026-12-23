@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.3.1 — 2026-12-23
+
+- Fixed a race that could report a disconnected serial device as suspended and leave buffered bytes out of a capture.
+- Fixed intermittent access errors when searching or exporting history while SerialDuo rotates logs on Windows.
+- The Windows desktop tests now pass WebView2 debugging options through the test window configuration. The release checks verify that the packaged desktop has no debugging port configured.
+
 ## 2.3.0 — 2026-12-23
 
 - The desktop, CLI and MCP clients share one IPC v2 service. Close active ports in the old service before upgrading from 2.2.x or earlier. SerialDuo backs up and migrates existing configuration on first start.
