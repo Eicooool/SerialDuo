@@ -52,7 +52,8 @@ import {
   profileMatch,
   offlinePortsWithLogs,
   orderedPorts,
-  resolveDeviceProfile,
+  portAlias,
+  profilesForSidebar,
 } from './ui/ports';
 import { appShortcutPrefix, useShortcuts, type ShortcutAction } from './ui/shortcuts';
 import { applyThemeToDocument, useTheme } from './ui/theme';
@@ -140,24 +141,12 @@ function App() {
   );
 
   // Compute single `pinned` list + offline ports with logs [R-02]
-  const { ordered, pinnedSet, offlineList } = useMemo(() => {
-    const profileList = [...hub.profiles.values()];
-    const profileToActivePort = new Map<string, string>();
-    for (const dev of hub.devices) {
-      const matched = resolveDeviceProfile(dev.port, dev.hwid, profileList, dev.usb_location);
-      if (matched) profileToActivePort.set(matched.id, dev.port);
-    }
-
+  const { ordered, pinnedSet, offlineList, sidebarProfiles } = useMemo(() => {
+    const sidebarProfiles = profilesForSidebar(hub.profiles.values(), hub.portProfiles, devicesMap);
     const pinnedList: string[] = [];
-    const loggedCandidates = new Set<string>();
-
-    for (const prof of profileList) {
-      const resolvedPort =
-        profileToActivePort.get(prof.id) ?? prof.last_seen_port ?? prof.match.port_fallback ?? '';
-      if (resolvedPort) {
-        loggedCandidates.add(resolvedPort);
-        if (prof.pinned) pinnedList.push(resolvedPort);
-      }
+    const loggedCandidates = new Set(sidebarProfiles.keys());
+    for (const [port, profile] of sidebarProfiles) {
+      if (profile.pinned) pinnedList.push(port);
     }
     for (const p of poolSnap.ports) {
       if (p && p !== '__empty__') loggedCandidates.add(p);
@@ -181,8 +170,9 @@ function App() {
       ordered: allOrdered,
       pinnedSet: new Set(pinnedList),
       offlineList: offline,
+      sidebarProfiles,
     };
-  }, [hub.devices, hub.openPorts, hub.profiles, poolSnap.ports, layout.showOfflineWithLogs]);
+  }, [hub.devices, hub.openPorts, hub.profiles, hub.portProfiles, devicesMap, poolSnap.ports, layout.showOfflineWithLogs]);
 
   const isSplit = layout.panes.length > 1 && layout.panes[1] !== undefined;
   const pane0 = layout.panes[0] || '';
@@ -215,14 +205,8 @@ function App() {
 
   const activeDevice = activePort ? devicesMap.get(activePort) : undefined;
   const activeSnapshot = activePort ? hub.openPorts.get(activePort) : undefined;
-  const activeProfile = activePort
-    ? resolveDeviceProfile(activePort, activeDevice?.hwid, hub.profiles.values(), activeDevice?.usb_location)
-    : null;
-  const activeLabel =
-    activeProfile?.alias ||
-    activeSnapshot?.profile_alias ||
-    activeDevice?.profile?.alias ||
-    activePort;
+  const activeProfile = hub.portProfiles.get(activePort);
+  const activeLabel = portAlias(activePort, activeProfile, activeDevice, activeSnapshot) || activePort;
 
   // The daemon can be a compatible version different from the desktop binary.
   const [appVersion, setAppVersion] = useState('');
@@ -249,10 +233,10 @@ function App() {
       const dev = devicesMap.get(port);
       const key = portConfigKey(port, dev?.hwid);
       if (drafts[key]) return drafts[key];
-      const prof = resolveDeviceProfile(port, dev?.hwid, hub.profiles.values(), dev?.usb_location);
+      const prof = hub.portProfiles.get(port);
       return layoutStore.withSavedBaudrate(key, prof?.serial ?? hub.settings.defaults);
     },
-    [hub.openPorts, drafts, devicesMap, hub.profiles, hub.settings.defaults],
+    [hub.openPorts, drafts, devicesMap, hub.portProfiles, hub.settings.defaults],
   );
 
   const handleSelectPort = useCallback((port: string, pane = layoutStore.getSnapshot().activePane) => {
@@ -266,7 +250,7 @@ function App() {
       const { serviceOnline, serviceBusy, portBusy } = hubStore.getSnapshot();
       if (!dev || !serviceOnline || serviceBusy || portBusy[port]) return;
       const cfg = resolvePortConfig(port);
-      const prof = resolveDeviceProfile(port, dev.hwid, hub.profiles.values(), dev.usb_location);
+      const prof = hub.portProfiles.get(port);
       try {
         await hubStore.connectPort(dev, cfg, {
           ...(prof?.id ? { profile: prof.id } : {}),
@@ -286,7 +270,7 @@ function App() {
         // hubStore logs notice
       }
     },
-    [devicesMap, resolvePortConfig, hub.profiles],
+    [devicesMap, resolvePortConfig, hub.portProfiles],
   );
 
   const handleOpenPort = useCallback((port: string, pane?: 0 | 1) => {
@@ -329,24 +313,21 @@ function App() {
   const handleTogglePin = useCallback(
     async (port: string) => {
       const dev = devicesMap.get(port);
-      const existing =
-        resolveDeviceProfile(port, dev?.hwid, hub.profiles.values(), dev?.usb_location) ??
-        [...hub.profiles.values()].find(
-          p => p.last_seen_port === port || p.match.port_fallback === port,
-        ) ??
-        null;
+      const existing = sidebarProfiles.get(port);
 
       if (existing) {
         await hubStore.upsertProfile({
           ...existing,
           pinned: !existing.pinned,
-          last_seen_port: existing.last_seen_port ?? port,
+          last_seen_port: port,
         });
         return;
       }
 
       const hwid = dev?.hwid?.trim() || null;
+      const template = hub.portProfiles.get(port);
       const created = createDefaultProfile({
+        ...template,
         id: makeProfileId(port),
         alias: port,
         pinned: true,
@@ -356,7 +337,7 @@ function App() {
       });
       await hubStore.upsertProfile(created);
     },
-    [devicesMap, hub.profiles, resolvePortConfig],
+    [devicesMap, sidebarProfiles, hub.portProfiles, resolvePortConfig],
   );
 
   const handleToggleSplit = useCallback(() => {
@@ -641,8 +622,7 @@ function App() {
     return [...names].map(p => {
       const snap = hub.openPorts.get(p);
       const dev = devicesMap.get(p);
-      const prof = resolveDeviceProfile(p, dev?.hwid, hub.profiles.values(), dev?.usb_location);
-      const label = prof?.alias || snap?.profile_alias || dev?.profile?.alias || p;
+      const label = portAlias(p, hub.portProfiles.get(p), dev, snap) || p;
       const state: WorkspaceHeaderTab['state'] = snap?.suspended
         ? 'suspended'
         : snap?.connected
@@ -654,7 +634,7 @@ function App() {
               : 'offline';
       return { port: p, label, state };
     });
-  }, [hub.openPorts, hub.profiles, devicesMap, pane0, pane1, activePort]);
+  }, [hub.openPorts, hub.portProfiles, devicesMap, pane0, pane1, activePort]);
 
   if (!hub.initialized) {
     return (
@@ -676,9 +656,8 @@ function App() {
   const panePorts = isSplit ? ['', ...ordered].map(value => {
     if (!value) return { value, label: t('选择串口…', 'Select port…') };
     const device = devicesMap.get(value);
-    const profile = resolveDeviceProfile(value, device?.hwid, hub.profiles.values(), device?.usb_location);
-    const alias = profile?.alias || hub.openPorts.get(value)?.profile_alias;
-    return { value, label: alias && alias !== value ? `${value} · ${alias}` : value };
+    const alias = portAlias(value, hub.portProfiles.get(value), device, hub.openPorts.get(value));
+    return { value, label: alias ? `${value} · ${alias}` : value };
   }) : [];
 
   function renderPane(paneIndex: 0 | 1, port: string) {
@@ -708,8 +687,7 @@ function App() {
 
     const snap = port ? hub.openPorts.get(port) : undefined;
     const dev = port ? devicesMap.get(port) : undefined;
-    const prof = port ? resolveDeviceProfile(port, dev?.hwid, hub.profiles.values(), dev?.usb_location) : null;
-    const label = prof?.alias || snap?.profile_alias || port || t('未选择串口', 'No port');
+    const label = portAlias(port, hub.portProfiles.get(port), dev, snap) || port || t('未选择串口', 'No port');
     const state = snap?.suspended
       ? 'suspended'
       : snap?.connected
@@ -979,6 +957,7 @@ function App() {
           shortcut={appShortcutPrefix(sessionPool.peek(activePort)?.view, hub.settings.shortcut_scheme)}
           ports={ordered}
           devices={hub.devices}
+          portProfiles={hub.portProfiles}
           commands={hub.commands.filter(cmd => cmd.profile_id === null || cmd.profile_id === activeProfile?.id)}
           serviceOnline={hub.serviceOnline}
           onClose={() => layoutStore.setCommandPaletteOpen(false)}

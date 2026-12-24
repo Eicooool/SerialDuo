@@ -20,7 +20,6 @@ import { sessionPool } from '../store/sessionPool';
 import { useText } from '../ui/i18n';
 import { Dialog } from '../ui/Popup';
 import { SelectMenu } from '../ui/SelectMenu';
-import { resolveDeviceProfile } from '../ui/ports';
 import { encodeCommand, isValidLineEnding } from './stream';
 
 export interface CommandDrawerProps {
@@ -60,13 +59,12 @@ function makeEmptyForm(hasProfile: boolean): CommandDraftForm {
 
 export function CommandDrawer({ port, open, embedded, onClose }: CommandDrawerProps) {
   const t = useText();
-  const { commands, settings, openPorts, serviceOnline, devices, profiles } = useHubSelector(s => ({
+  const { commands, settings, openPorts, serviceOnline, profile } = useHubSelector(s => ({
     commands: s.commands,
     settings: s.settings,
     openPorts: s.openPorts,
     serviceOnline: s.serviceOnline,
-    devices: s.devices,
-    profiles: s.profiles,
+    profile: s.portProfiles.get(port),
   }));
   const layout = useLayoutStore();
 
@@ -80,11 +78,6 @@ export function CommandDrawer({ port, open, embedded, onClose }: CommandDrawerPr
   const [runningId, setRunningId] = useState<string | null>(null);
   const currentRun = useRef<AbortController | null>(null);
 
-  const profile = useMemo(() => {
-    if (!port) return null;
-    const dev = devices.find(d => d.port === port);
-    return resolveDeviceProfile(port, dev?.hwid, profiles.values(), dev?.usb_location);
-  }, [port, devices, profiles]);
   const profileId = profile?.id ?? null;
   const encoding = profile?.encoding ?? settings.encoding;
 
@@ -140,8 +133,7 @@ export function CommandDrawer({ port, open, embedded, onClose }: CommandDrawerPr
         }
         const settled = await Promise.allSettled(
           targets.map(targetPort => {
-            const dev = hub.devices.find(d => d.port === targetPort);
-            const prof = resolveDeviceProfile(targetPort, dev?.hwid, hub.profiles.values(), dev?.usb_location);
+            const prof = hub.portProfiles.get(targetPort);
             const targetEncoding = prof?.encoding ?? hub.settings.encoding;
             const encoded = encodeCommand(lines[i], cmd.format === 'hex', cmd.newline, targetEncoding, t);
             const opts = {

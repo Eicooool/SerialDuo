@@ -74,7 +74,6 @@ import { formatError } from '../ui/errors';
 import { useText } from '../ui/i18n';
 import { Dialog, MenuItem, Popup } from '../ui/Popup';
 import { SelectMenu } from '../ui/SelectMenu';
-import { resolveDeviceProfile } from '../ui/ports';
 import { appShortcutPrefix, canAutoFocusTerminal } from '../ui/shortcuts';
 import {
   computeAnchoredScrollTop,
@@ -384,7 +383,7 @@ export function UnifiedTerminal({
       terminalFontSize: s.terminalFontSize,
       snapshot: port ? s.openPorts.get(port) : undefined,
       device: dev,
-      profile: port ? resolveDeviceProfile(port, dev?.hwid, s.profiles.values(), dev?.usb_location) : null,
+      profile: s.portProfiles.get(port),
       portBusyOp: port ? s.portBusy[port] : undefined,
     };
   });

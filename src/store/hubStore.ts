@@ -69,7 +69,7 @@ import {
 } from '../bridge';
 import { textFor } from '../ui/i18n';
 import { aiNote } from '../terminal/aiNotes';
-import { resolveDeviceProfile } from '../ui/ports';
+import { profilesByPort } from '../ui/ports';
 import { layoutStore, portConfigKey, type LayoutStore } from './layoutStore';
 import { noticeStore, type NoticeStore } from './noticeStore';
 import { migrateLegacyStorage, sessionPool, type PortSessionPool } from './sessionPool';
@@ -96,6 +96,7 @@ export interface HubState {
   openPorts: Map<string, PortSnapshot>;
   mcpClients: ClientInfo[];
   profiles: Map<string, DeviceProfile>;
+  portProfiles: Map<string, DeviceProfile>;
   settings: GlobalSettings;
   terminalFontSize: number;
   logging: LoggingConfig;
@@ -145,6 +146,7 @@ function createInitialState(): HubState {
     openPorts: new Map(),
     mcpClients: [],
     profiles: new Map(),
+    portProfiles: new Map(),
     settings: { ...DEFAULT_GLOBAL_SETTINGS, defaults: { ...DEFAULT_PORT_CONFIG } },
     terminalFontSize: DEFAULT_GLOBAL_SETTINGS.font_size,
     logging: { ...DEFAULT_LOGGING_CONFIG },
@@ -202,6 +204,9 @@ export class HubStore {
 
   private setState(patch: Partial<HubState>): void {
     this.state = { ...this.state, ...patch };
+    if (patch.devices || patch.profiles) {
+      this.state.portProfiles = profilesByPort(this.state.devices, this.state.profiles.values());
+    }
     for (const listener of this.listeners) listener();
   }
 
@@ -513,8 +518,7 @@ export class HubStore {
   }
 
   getProfileForPort(port: string): DeviceProfile | null {
-    const dev = this.state.devices.find(d => d.port === port);
-    return resolveDeviceProfile(port, dev?.hwid, this.state.profiles.values(), dev?.usb_location);
+    return this.state.portProfiles.get(port) ?? null;
   }
 
   async connectPort(

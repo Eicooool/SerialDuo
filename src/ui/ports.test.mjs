@@ -6,6 +6,10 @@ import {
   formatBytes,
   offlinePortsWithLogs,
   orderedPorts,
+  portAlias,
+  profileMatch,
+  profilesByPort,
+  profilesForSidebar,
   resolveDeviceProfile,
   searchTarget,
 } from './ports.ts';
@@ -101,6 +105,65 @@ test('4-level HWID profile resolution matches exact HWID, VID:PID disambiguation
 
   // Priority 4: none
   assert.equal(resolveDeviceProfile('COM99', 'USB VID:PID=FFFF:FFFF', profiles), null);
+});
+
+test('CH344 siblings never share a pin or alias, even with a stale last_seen_port', () => {
+  const hwid = 'USB VID:PID=1A86:55D5 SER=0123456789';
+  const devices = ['COM10', 'COM11', 'COM6', 'COM9'].map(port => ({ port, hwid, usb_location: 'Hub 1' }));
+  const profile = port => ({ id: port, alias: port, match: profileMatch(port, hwid, 'Hub 1'), last_seen_port: port, pinned: true });
+  const profiles = [{ ...profile('COM6'), last_seen_port: 'COM11' }];
+  function sidebar(available) {
+    return profilesForSidebar(profiles, profilesByPort(available, profiles), new Map(available.map(d => [d.port, d])));
+  }
+  assert.deepEqual([...sidebar(devices).keys()], ['COM6']);
+  for (const port of ['COM10', 'COM9', 'COM11']) {
+    assert.equal(sidebar(devices).has(port), false);
+    profiles.push(profile(port));
+  }
+  sidebar(devices).get('COM9').pinned = false;
+  for (const available of [devices, devices.toReversed(), [devices[1]], []]) {
+    const rows = sidebar(available);
+    assert.deepEqual([...rows].filter(([, p]) => p.pinned).map(([port]) => port), ['COM6', 'COM10', 'COM11']);
+    for (const { port } of devices) assert.equal(rows.get(port)?.id, port);
+  }
+});
+
+test('port labels hide automatic aliases and stale sibling snapshots but retain custom names', () => {
+  const profile = { id: 'six', alias: 'COM6', match: { port_fallback: 'COM6' } };
+  const snapshot = { profile_id: 'six', profile_alias: 'COM6' };
+  assert.equal(portAlias('COM10', undefined, { profile }, snapshot), '');
+  assert.equal(portAlias('COM6', profile), '');
+  assert.equal(portAlias('COM10', profile), '');
+  assert.equal(portAlias('COM10', { ...profile, alias: 'Board Ten' }), 'Board Ten');
+});
+
+test('shared USB model alone cannot override a different serial number or location', () => {
+  const generic = 'USB VID:PID=1A86:7523';
+  const profile = { id: 'board', match: profileMatch('COM6', generic + ' SER=A', 'Hub 1') };
+  assert.equal(resolveDeviceProfile('COM10', generic + ' SER=B', [profile], 'Hub 1'), null);
+  assert.equal(resolveDeviceProfile('COM10', generic + ' SER=A', [profile], 'Hub 2'), profile);
+  const serialless = { match: profileMatch('COM6', generic, 'Hub 1') };
+  assert.equal(resolveDeviceProfile('COM10', generic, [serialless], 'Hub 2'), null);
+  assert.equal(resolveDeviceProfile('COM10', generic, [serialless], 'Hub 1'), serialless);
+  const devices = [
+    { port: 'COM10', hwid: generic + ' SER=A', usb_location: 'Hub 2' },
+    { port: 'COM6', hwid: generic, usb_location: 'Hub 1' },
+  ];
+  const policy = { id: 'family', match: { vid_pid: '1A86:7523' }, permission_policy: 'read_only' };
+  const matched = profilesByPort(devices, [profile, policy]);
+  assert.equal(matched.get('COM10'), profile);
+  assert.equal(matched.get('COM6'), policy);
+});
+
+test('unplugging a pinned sibling keeps the model-wide policy on the remaining port', () => {
+  const hwid = 'USB VID:PID=1A86:7523';
+  const policy = { id: 'family', match: { vid_pid: '1A86:7523' }, permission_policy: 'read_only' };
+  const pin = { id: 'pin', pinned: true, match: profileMatch('COM10', hwid), last_seen_port: 'COM10' };
+  const devices = ['COM9', 'COM10'].map(port => ({ port, hwid }));
+  for (const available of [devices, devices.slice(0, 1)]) {
+    assert.equal(profilesByPort(available, [pin, policy]).get('COM9'), policy);
+  }
+  assert.equal(profilesByPort(devices, [policy, pin]).get('COM10'), pin);
 });
 
 test('searchTarget prioritizes exact case-insensitive match over prefix match', () => {

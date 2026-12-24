@@ -29,6 +29,114 @@ fn device_change_broadcast_reaches_the_daemon_and_stops_cleanly() {
 }
 
 #[test]
+fn shared_usb_identity_does_not_spread_a_profile_across_channels() {
+    let hwid = "USB VID:PID=1A86:55D5 SER=0123456789";
+    let mut devices = ["COM10", "COM11", "COM6", "COM9"]
+        .map(|port| json!({"port":port,"hwid":hwid,"usb_location":"Hub 1"}));
+    let profile = |port: &str| {
+        json!({
+            "id":port.to_lowercase(),"alias":port,"serial":Config::default(),"pinned":true,
+            "last_seen_port":"COM11","match":{"hwid_exact":hwid,"usb_location":"Hub 1",
+            "vid_pid":"1A86:55D5","port_fallback":port}
+        })
+    };
+    let mut cfg = Shared::default();
+    cfg.profiles["profiles"] = json!([profile("COM6")]);
+    let single = config::with_profiles(
+        vec![devices[1].clone()],
+        &[profile("COM6"), profile("COM11")],
+    );
+    assert_eq!(single[0]["profile"]["alias"], "COM11");
+    for dev in config::with_profiles(devices.to_vec(), cfg.devices()) {
+        assert_eq!(dev["profile"].is_null(), dev["port"] != "COM6");
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = Hub::new(tmp.path().into(), cfg.clone());
+    let opened = RUNTIME
+        .block_on(hub.open_device(
+            &devices[0],
+            &devices,
+            &json!({"telnet_mode":"disabled"}),
+            &request("gui"),
+            |_, _| Ok(Arc::new(device::Loopback::default())),
+            None,
+        ))
+        .unwrap();
+    assert!(opened["profile_id"].is_null());
+    let port = hub.get("COM10").unwrap();
+    devices.reverse();
+    cfg.profiles["profiles"] = json!([profile("COM6"), profile("COM10")]);
+    for dev in config::with_profiles(devices.to_vec(), cfg.devices()) {
+        if dev["port"] == "COM6" || dev["port"] == "COM10" {
+            assert_eq!(dev["profile"]["alias"], dev["port"]);
+        } else {
+            assert!(dev["profile"].is_null());
+        }
+    }
+    port.prepare_access(&cfg, &devices).unwrap()();
+    assert_eq!(port.snapshot()["profile_alias"], "COM10");
+    cfg.profiles["profiles"] = json!([profile("COM6")]);
+    port.prepare_access(&cfg, &devices).unwrap()();
+    assert!(port.snapshot()["profile_id"].is_null());
+}
+
+#[test]
+fn unique_serial_follows_port_changes_but_weaker_keys_cannot_override_conflicts() {
+    let hwid = "USB VID:PID=1234:5678 SER=board";
+    let mut profiles = [json!({"match":{"hwid_exact":hwid,"usb_location":"Hub 1",
+        "vid_pid":"1234:5678","port_fallback":"COM6"}})];
+    assert!(config::resolve_profile(&profiles, "COM10", hwid, Some("Hub 2"), &[]).is_some());
+    let other = "USB VID:PID=1234:5678 SER=other";
+    assert!(config::resolve_profile(&profiles, "COM10", other, Some("Hub 1"), &[]).is_none());
+    profiles[0]["match"]["hwid_exact"] = Value::Null;
+    assert!(config::resolve_profile(&profiles, "COM10", other, Some("Hub 2"), &[]).is_none());
+}
+
+#[test]
+fn shared_vid_pid_keeps_unbound_policy_and_respects_other_devices_stronger_keys() {
+    let generic = "USB VID:PID=1234:5678";
+    let hwid = "USB VID:PID=1234:5678 SER=board";
+    let devices = [
+        json!({"port":"COM6","hwid":hwid,"usb_location":"Hub 1"}),
+        json!({"port":"COM10","hwid":generic}),
+    ];
+    let profiles = [
+        json!({"id":"board","match":{"hwid_exact":hwid,"vid_pid":"1234:5678","port_fallback":"COM10"}}),
+        json!({"id":"location","match":{"usb_location":"Hub 1","vid_pid":"1234:5678","port_fallback":"COM10"}}),
+        json!({"id":"policy","permission_policy":"read_only","match":{"vid_pid":"1234:5678"},"last_seen_port":"COM6"}),
+    ];
+    let matched = config::resolve_profile(&profiles, "COM10", generic, None, &devices).unwrap();
+    assert_eq!(matched["permission_policy"], "read_only");
+    assert!(config::resolve_profile(&profiles[..2], "COM10", generic, None, &devices).is_none());
+    let location_only = [json!({"match":{"hwid_exact":hwid,"usb_location":"Hub 2"}})];
+    assert!(
+        config::resolve_profile(&location_only, "COM10", generic, Some("Hub 2"), &devices)
+            .is_none()
+    );
+}
+
+#[test]
+fn unplugging_a_pinned_sibling_keeps_the_model_wide_policy() {
+    let hwid = "USB VID:PID=1A86:7523";
+    let profiles = [
+        json!({"id":"pin","match":{"vid_pid":"1A86:7523","port_fallback":"COM10"},"last_seen_port":"COM10","pinned":true}),
+        json!({"id":"family","match":{"vid_pid":"1A86:7523"},"permission_policy":"read_only","telnet_mode":"disabled"}),
+    ];
+    let devices = ["COM9", "COM10"].map(|port| json!({"port":port,"hwid":hwid}));
+    for available in [&devices[..], &devices[..1]] {
+        assert_eq!(
+            config::resolve_profile(&profiles, "COM9", hwid, None, available),
+            Some(&profiles[1])
+        );
+    }
+    assert_eq!(
+        config::resolve_profile(&profiles, "COM10", hwid, None, &devices),
+        Some(&profiles[0])
+    );
+}
+
+#[test]
 fn reconnect_requires_original_identity_and_a_matching_device() {
     let adapter = "USB VID:PID=1234:5678";
     let original = json!({"port":NAME,"hwid":adapter,"usb_location":"Hub 1"});
@@ -74,6 +182,7 @@ fn reconnect_retries_only_disconnected_sessions_and_replaces_the_epoch() {
     let before = RUNTIME
         .block_on(rig.hub.open_device(
             &original,
+            std::slice::from_ref(&original),
             &json!({"telnet_mode":"disabled","baudrate":9600}),
             &request("gui"),
             move |_, _| Ok(dev),

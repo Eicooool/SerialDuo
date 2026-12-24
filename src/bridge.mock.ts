@@ -1,7 +1,7 @@
 import pkg from '../package.json' with { type: 'json' };
 import { DEFAULT_GLOBAL_SETTINGS } from './bridge';
 import { nextDirectLine } from './terminal/directInput';
-import { resolveDeviceProfile } from './ui/ports';
+import { profilesByPort } from './ui/ports';
 import type {
   ApprovalEvent,
   ApprovalRequest,
@@ -687,10 +687,9 @@ export class MockDaemon {
   }
 
   private syncDeviceProfiles(): void {
-    const findProfile = (dev: Device) =>
-      resolveDeviceProfile(dev.port, dev.hwid, this.profiles, dev.usb_location);
+    const matched = profilesByPort(this.devices, this.profiles);
     this.devices = this.devices.map(dev => {
-      const p = findProfile(dev);
+      const p = matched.get(dev.port);
       return {
         ...dev,
         profile: p ? { id: p.id, alias: p.alias, notes: p.notes, baudrate: p.serial.baudrate } : null,
@@ -698,7 +697,7 @@ export class MockDaemon {
     });
     for (const snap of this.openPorts.values()) {
       const dev = this.devices.find(d => d.port === snap.port);
-      const p = dev ? findProfile(dev) : this.profiles.find(pr => pr.id === snap.profile_id) ?? null;
+      const p = dev ? matched.get(dev.port) : this.profiles.find(pr => pr.id === snap.profile_id);
       snap.profile_id = p?.id ?? null;
       snap.profile_alias = p?.alias ?? null;
     }

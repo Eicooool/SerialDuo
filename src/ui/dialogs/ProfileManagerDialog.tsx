@@ -17,7 +17,7 @@ import { Parameters } from '../Parameters';
 import { Dialog } from '../Popup';
 import { ENCODING_OPTIONS, SelectMenu } from '../SelectMenu';
 import { useText } from '../i18n';
-import { profileMatch, resolveDeviceProfile } from '../ports';
+import { profileMatch } from '../ports';
 
 export interface ProfileManagerDialogProps {
   initialPort?: string | null;
@@ -41,8 +41,9 @@ function cloneProfile(p: DeviceProfile): DeviceProfile {
 
 export default function ProfileManagerDialog({ initialPort, onClose }: ProfileManagerDialogProps) {
   const t = useText();
-  const { profiles, devices, commands, defaults } = useHubSelector(s => ({
+  const { profiles, devices, commands, defaults, portProfiles } = useHubSelector(s => ({
     profiles: s.profiles,
+    portProfiles: s.portProfiles,
     devices: s.devices,
     commands: s.commands,
     defaults: s.settings.defaults,
@@ -53,7 +54,7 @@ export default function ProfileManagerDialog({ initialPort, onClose }: ProfileMa
   const initialSelection = useMemo(() => {
     if (initialPort) {
       const dev = devices.find(d => d.port === initialPort);
-      const matched = resolveDeviceProfile(initialPort, dev?.hwid, profileList, dev?.usb_location);
+      const matched = portProfiles.get(initialPort);
       if (matched) return { id: matched.id, draft: cloneProfile(matched), isNew: false };
       return {
         id: '__new__',
@@ -69,7 +70,7 @@ export default function ProfileManagerDialog({ initialPort, onClose }: ProfileMa
     }
     if (profileList[0]) return { id: profileList[0].id, draft: cloneProfile(profileList[0]), isNew: false };
     return null;
-  }, [initialPort, devices, profileList, defaults]);
+  }, [initialPort, devices, portProfiles, profileList, defaults]);
 
   const [filterText, setFilterText] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(initialSelection?.id ?? null);

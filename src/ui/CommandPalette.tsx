@@ -21,9 +21,10 @@ import {
   Trash2,
   WrapText,
 } from 'lucide-react';
-import type { CommandPresetItem, Device } from '../bridge';
+import type { CommandPresetItem, Device, DeviceProfile } from '../bridge';
 import { useDialogFocus } from './Popup';
 import { useText } from './i18n';
+import { portAlias } from './ports';
 
 export interface PaletteItem {
   id: string;
@@ -38,6 +39,7 @@ export interface CommandPaletteProps {
   shortcut: string;
   ports: string[];
   devices: Device[];
+  portProfiles: ReadonlyMap<string, DeviceProfile>;
   commands: CommandPresetItem[];
   serviceOnline: boolean;
   onClose: () => void;
@@ -50,6 +52,7 @@ export function CommandPalette({
   shortcut,
   ports,
   devices,
+  portProfiles,
   commands,
   serviceOnline,
   onClose,
@@ -105,10 +108,11 @@ export function CommandPalette({
 
     for (const p of ports) {
       const dev = devMap.get(p);
+      const alias = portAlias(p, portProfiles.get(p));
       items.push({
         id: `port:${p}`,
         group: portGroup,
-        label: dev?.profile?.alias ? `${dev.profile.alias} · ${p}` : p,
+        label: alias ? `${alias} · ${p}` : p,
         meta: dev?.description || p,
         icon: Plug,
         run: () => onSelectPort(p),
@@ -126,7 +130,7 @@ export function CommandPalette({
       });
     }
     return items;
-  }, [ports, devices, commands, shortcut, serviceOnline, onAction, onSelectPort, onRunCommand, t]);
+  }, [ports, devices, portProfiles, commands, shortcut, serviceOnline, onAction, onSelectPort, onRunCommand, t]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();

@@ -14,7 +14,6 @@ import { sessionPool, usePortSession } from '../store/sessionPool';
 import { noticeStore } from '../store/noticeStore';
 import { useText } from '../ui/i18n';
 import { MenuItem, Popup } from '../ui/Popup';
-import { resolveDeviceProfile } from '../ui/ports';
 import {
   MAX_SEND_BYTES,
   encodeCommand,
@@ -41,10 +40,9 @@ export function SenderBar({
 }: SenderBarProps) {
   const t = useText();
   const session = usePortSession(port);
-  const { openPorts, devices, profiles, settings, commands } = useHubSelector(s => ({
+  const { openPorts, portProfiles, settings, commands } = useHubSelector(s => ({
     openPorts: s.openPorts,
-    devices: s.devices,
-    profiles: s.profiles,
+    portProfiles: s.portProfiles,
     settings: s.settings,
     commands: s.commands,
   }));
@@ -144,15 +142,10 @@ export function SenderBar({
   async function sendOnce(clearDraftAfter: boolean) {
     if (sendingRef.current || !ready) return;
 
-    const getPortProfile = (targetPort: string) => {
-      const dev = devices.find(d => d.port === targetPort);
-      return resolveDeviceProfile(targetPort, dev?.hwid, profiles.values(), dev?.usb_location);
-    };
-
     const prepared: Array<{ targetPort: string; encoded: ReturnType<typeof encodeCommand>; opts: { char_delay_ms?: number; line_delay_ms?: number } }> = [];
     try {
       for (const targetPort of targets) {
-        const prof = getPortProfile(targetPort);
+        const prof = portProfiles.get(targetPort);
         const targetEncoding = targetPort === port ? encoding : (prof?.encoding ?? settings.encoding);
         const encoded = encodeCommand(sender.draft, sender.hexMode, activeEnding, targetEncoding, t);
         prepared.push({
@@ -248,10 +241,7 @@ export function SenderBar({
     return () => window.clearInterval(timer);
   }, [sender.repeatEnabled, sender.repeatIntervalMs, ready, validation.valid, port]);
 
-  const activeProfileId = useMemo(() => {
-    const dev = devices.find(d => d.port === port);
-    return resolveDeviceProfile(port, dev?.hwid, profiles.values(), dev?.usb_location)?.id ?? null;
-  }, [port, devices, profiles]);
+  const activeProfileId = portProfiles.get(port)?.id ?? null;
 
   const slashMatches = useMemo(() => {
     if (!slashOpen || !sender.draft.startsWith('/')) return [];

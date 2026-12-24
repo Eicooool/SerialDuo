@@ -2,6 +2,7 @@ import type { ActiveExecution, Device, DeviceProfile, PortSnapshot } from '../br
 import type { Text } from './i18n';
 
 const NATURAL_TOKEN_RE = /(\d+|\D+)/g;
+const SERIAL_RE = /(?:^|\s)SER=\S+/;
 
 /**
  * Natural port sorting compatible with both Windows (`COM1`, `COM2`, `COM10`)
@@ -110,13 +111,6 @@ export function offlinePortsWithLogs(
   return [...result].sort(comparePortNames);
 }
 
-/**
- * 4-level HWID matching algorithm (V3_UPGRADE_SPEC Ch 4.3):
- * 1. Exact HWID (`hwid_exact`)
- * 2. VID:PID + disambiguation via `last_seen_port` or `port_fallback`
- * 3. Port fallback (`port_fallback`, only when `hwid_exact` and `vid_pid` are unset)
- * 4. None (fall back to global defaults)
- */
 export function extractVidPid(hwid?: string | null): string | null {
   if (!hwid) return null;
   const match = /VID:PID=([0-9A-Fa-f]{4}:[0-9A-Fa-f]{4})/.exec(hwid);
@@ -125,7 +119,7 @@ export function extractVidPid(hwid?: string | null): string | null {
 
 export function profileMatch(port: string, hwid?: string | null, usbLocation?: string | null): DeviceProfile['match'] {
   return {
-    hwid_exact: hwid && /(?:^|\s)SER=\S+/.test(hwid) ? hwid : null,
+    hwid_exact: hwid && SERIAL_RE.test(hwid) ? hwid : null,
     usb_location: usbLocation?.trim() || null,
     vid_pid: extractVidPid(hwid),
     port_fallback: port,
@@ -137,41 +131,97 @@ export function resolveDeviceProfile(
   hwid: string | null | undefined,
   profiles: Iterable<DeviceProfile>,
   usbLocation?: string | null,
+  devices: readonly Device[] = [],
 ): DeviceProfile | null {
-  const list = [...profiles];
+  const list: DeviceProfile[] = Array.isArray(profiles) ? profiles : [...profiles];
   const match = profileMatch(port, hwid, usbLocation);
-  const preferred = (candidates: DeviceProfile[]) => candidates.length === 1
-    ? candidates[0]
-    : candidates.find(p => p.last_seen_port === port) ?? candidates.find(p => p.match.port_fallback === port);
-  // Priority 1: Exact HWID (with unique serial number)
+  const preferred = (candidates: DeviceProfile[], shared: boolean) => {
+    // Sibling UARTs can share all hardware keys, and older versions overwrote last_seen_port.
+    const bound = candidates.find(p => p.match.port_fallback === port);
+    if (bound) return bound;
+    const eligible = shared ? candidates.filter(p => !p.match.port_fallback) : candidates;
+    return eligible.length === 1 ? eligible[0] : eligible.find(p => p.last_seen_port === port);
+  };
   if (match.hwid_exact) {
-    const exact = preferred(list.filter(p => p.match.hwid_exact === match.hwid_exact));
+    const exact = preferred(
+      list.filter(p => p.match.hwid_exact === match.hwid_exact),
+      devices.some(d => d.port !== port && d.hwid === match.hwid_exact),
+    );
     if (exact) return exact;
   }
-  // Priority 2: USB topology location (disambiguates serial-less identical VID:PID adapters)
+  const compatible = list.filter(p => {
+    const exact = p.match.hwid_exact;
+    return !exact || !SERIAL_RE.test(exact) || exact === match.hwid_exact ||
+      (!match.hwid_exact && !devices.some(d => d.hwid === exact));
+  });
   if (match.usb_location) {
     const byLoc = preferred(
-      list.filter(p => p.match.usb_location && p.match.usb_location === match.usb_location),
+      compatible.filter(p => p.match.usb_location === match.usb_location),
+      devices.some(d => d.port !== port && d.usb_location?.trim() === match.usb_location),
     );
     if (byLoc) return byLoc;
   }
-  // Priority 3: VID:PID family with last_seen_port / port_fallback disambiguation
   if (match.vid_pid) {
-    const family = preferred(list.filter(p => p.match.vid_pid === match.vid_pid));
-    if (family) return family;
+    const family = compatible.filter(p => {
+      const location = p.match.usb_location;
+      return p.match.vid_pid === match.vid_pid && (!location || location === match.usb_location ||
+        (!match.usb_location && !devices.some(d => d.usb_location?.trim() === location)));
+    });
+    const shared = family.some(({ match: m }) => !m.hwid_exact && !m.usb_location && !m.port_fallback) ||
+      devices.some(d => d.port !== port && extractVidPid(d.hwid) === match.vid_pid);
+    const byModel = preferred(family, shared);
+    if (byModel) return byModel;
   }
 
-  // Priority 4: Port fallback (only when hwid_exact, usb_location and vid_pid are all unset)
-  const fallback = list.find(
-    p =>
-      !p.match.hwid_exact &&
-      !p.match.usb_location &&
-      !p.match.vid_pid &&
-      p.match.port_fallback?.toLowerCase() === port.toLowerCase(),
-  );
-  if (fallback) return fallback;
+  return list.find(p => portOnlyMatch(p)?.toLowerCase() === port.toLowerCase()) ?? null;
+}
 
-  return null;
+function portOnlyMatch({ match }: DeviceProfile) {
+  return !match.hwid_exact && !match.usb_location && !match.vid_pid ? match.port_fallback : null;
+}
+
+export function profilesByPort(devices: Device[], profiles: Iterable<DeviceProfile>): Map<string, DeviceProfile> {
+  const list = [...profiles];
+  const result = new Map<string, DeviceProfile>();
+  for (const dev of devices) {
+    const profile = resolveDeviceProfile(dev.port, dev.hwid, list, dev.usb_location, devices);
+    if (profile) result.set(dev.port, profile);
+  }
+  for (const profile of list) {
+    const port = portOnlyMatch(profile);
+    if (port && !result.has(port)) result.set(port, profile);
+  }
+  return result;
+}
+
+export function profilesForSidebar(
+  profiles: Iterable<DeviceProfile>,
+  portProfiles: ReadonlyMap<string, DeviceProfile>,
+  devices: ReadonlyMap<string, Device>,
+): Map<string, DeviceProfile> {
+  const active = new Map<string, string | null>();
+  for (const [port, profile] of portProfiles) {
+    // An unbound template can supply settings to multiple ports but has only one pin.
+    if (!active.has(profile.id)) active.set(profile.id, port);
+    else active.set(profile.id, profile.pinned ? profile.last_seen_port : null);
+  }
+  const list = [...profiles];
+  const bound = new Set(list.map(p => p.match.port_fallback));
+  const result = new Map<string, DeviceProfile>();
+  for (const profile of list) {
+    const last = profile.last_seen_port;
+    const port = active.has(profile.id) ? active.get(profile.id)
+      : last && !bound.has(last) ? last : profile.match.port_fallback;
+    if (port && (!devices.has(port) || portProfiles.get(port)?.id === profile.id)) result.set(port, profile);
+  }
+  return result;
+}
+
+export function portAlias(port: string, profile?: DeviceProfile | null, device?: Device, snapshot?: PortSnapshot): string {
+  // Older daemons can report the same automatic profile on every sibling session.
+  const sessionAlias = !device || snapshot?.profile_id !== device.profile?.id ? snapshot?.profile_alias : '';
+  const alias = profile?.alias || sessionAlias;
+  return alias && alias !== port && alias !== profile?.match.port_fallback ? alias : '';
 }
 
 export function searchTarget(visible: string[], query: string, current: string): string | undefined {

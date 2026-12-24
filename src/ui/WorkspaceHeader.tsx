@@ -32,6 +32,7 @@ import type { SplitDirection } from '../store/layoutStore';
 import { Parameters } from './Parameters';
 import { PermissionPopover } from './PermissionPopover';
 import { useText } from './i18n';
+import { portAlias } from './ports';
 
 export interface WorkspaceHeaderTab {
   port: string;
@@ -247,7 +248,7 @@ export function WorkspaceHeader({
     : port
       ? [{
           port,
-          label: profile?.alias || snapshot?.profile_alias || device?.profile?.alias || port,
+          label: portAlias(port, profile, device, snapshot) || port,
           state: isConnected ? 'connected' : isSuspended ? 'suspended' : isDisconnected ? 'disconnected' : device ? 'idle' : 'offline',
         }]
       : [];

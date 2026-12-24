@@ -230,7 +230,7 @@ pub(super) fn diff(
 
 pub(super) fn offline_bundle(root: &Path, port: &str, cfg: &Shared, meta: Value) -> Result<Value> {
     let mut seen = cfg.devices().iter().filter(|p| p["last_seen_port"] == port);
-    let profile = config::resolve_profile(cfg.devices(), port, "", None)
+    let profile = config::resolve_profile(cfg.devices(), port, "", None, &[])
         .or_else(|| seen.next().filter(|_| seen.next().is_none()))
         .unwrap_or(&Value::Null);
     let serial = profile.get("serial").unwrap_or(&cfg.settings["defaults"]);

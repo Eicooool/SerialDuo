@@ -728,35 +728,65 @@ pub(crate) fn has_serial(hwid: &str) -> bool {
     hwid.split_whitespace()
         .any(|v| v.strip_prefix("SER=").is_some_and(|s| !s.is_empty()))
 }
+fn vid_pid(hwid: &str) -> Option<&str> {
+    hwid.split_whitespace()
+        .find_map(|s| s.strip_prefix("VID:PID="))
+}
 pub fn resolve_profile<'a>(
     profiles: &'a [Value],
     port: &str,
     hwid: &str,
     usb_location: Option<&str>,
+    devices: &[Value],
 ) -> Option<&'a Value> {
-    if has_serial(hwid) {
+    let others = devices.iter().filter(|d| d["port"] != port);
+    let other_hwid = |id: &str| others.clone().any(|d| d["hwid"] == id);
+    let other_location = |location: &str| {
+        others
+            .clone()
+            .any(|d| d["usb_location"].as_str().map(str::trim) == Some(location))
+    };
+    let serial = has_serial(hwid);
+    if serial {
         let exact = profiles.iter().filter(|p| p["match"]["hwid_exact"] == hwid);
-        if let Some(p) = preferred(exact, port) {
+        if let Some(p) = preferred(exact, port, other_hwid(hwid)) {
             return Some(p);
         }
     }
-    if let Some(location) = usb_location.map(str::trim).filter(|s| !s.is_empty()) {
-        let matches = profiles
-            .iter()
+    let compatible = profiles.iter().filter(|p| {
+        let exact = p["match"]["hwid_exact"].as_str().unwrap_or_default();
+        !has_serial(exact) || exact == hwid || (!serial && !other_hwid(exact))
+    });
+    let location = usb_location.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(location) = location {
+        let matches = compatible
+            .clone()
             .filter(|p| p["match"]["usb_location"] == location);
-        if let Some(p) = preferred(matches, port) {
+        if let Some(p) = preferred(matches, port, other_location(location)) {
             return Some(p);
         }
     }
-    if let Some(id) = hwid
-        .split_whitespace()
-        .find_map(|s| s.strip_prefix("VID:PID="))
-    {
+    if let Some(id) = vid_pid(hwid) {
         let id = id.to_ascii_uppercase();
-        if let Some(p) = preferred(
-            profiles.iter().filter(|p| p["match"]["vid_pid"] == id),
-            port,
-        ) {
+        let matches = compatible.filter(|p| {
+            let saved = p["match"]["usb_location"].as_str().unwrap_or_default();
+            p["match"]["vid_pid"] == id
+                && (saved.is_empty()
+                    || location == Some(saved)
+                    || (location.is_none() && !other_location(saved)))
+        });
+        // A model-wide template still applies when the pinned sibling is unplugged.
+        let shared = matches.clone().any(|p| {
+            ["hwid_exact", "usb_location", "port_fallback"]
+                .iter()
+                .all(|&key| p["match"][key].as_str().is_none_or(str::is_empty))
+        }) || others.clone().any(|d| {
+            d["hwid"]
+                .as_str()
+                .and_then(vid_pid)
+                .is_some_and(|v| v.eq_ignore_ascii_case(&id))
+        });
+        if let Some(p) = preferred(matches, port, shared) {
             return Some(p);
         }
     }
@@ -769,20 +799,28 @@ pub fn resolve_profile<'a>(
                 .all(|&key| p["match"][key].as_str().is_none_or(str::is_empty))
     })
 }
-fn preferred<'a>(matches: impl Iterator<Item = &'a Value>, port: &str) -> Option<&'a Value> {
-    let matches = matches.collect::<Vec<_>>();
+fn preferred<'a>(
+    matches: impl Iterator<Item = &'a Value>,
+    port: &str,
+    shared: bool,
+) -> Option<&'a Value> {
+    // Composite UARTs may have overwritten last_seen_port. Keep unbound policies available.
+    let matches = matches
+        .filter(|p| {
+            !shared
+                || p["match"]["port_fallback"]
+                    .as_str()
+                    .is_none_or(|s| s.is_empty() || s == port)
+        })
+        .collect::<Vec<_>>();
     if matches.len() == 1 {
         return Some(matches[0]);
     }
     matches
         .iter()
         .copied()
-        .find(|p| p["last_seen_port"] == port)
-        .or_else(|| {
-            matches
-                .into_iter()
-                .find(|p| p["match"]["port_fallback"] == port)
-        })
+        .find(|p| p["match"]["port_fallback"] == port)
+        .or_else(|| matches.into_iter().find(|p| p["last_seen_port"] == port))
 }
 pub fn find_profile<'a>(profiles: &'a [Value], key: &str) -> crate::hub::Result<&'a Value> {
     let mut matches = profiles
@@ -800,14 +838,17 @@ pub fn find_profile<'a>(profiles: &'a [Value], key: &str) -> crate::hub::Result<
     Ok(profile)
 }
 pub fn with_profiles(mut devices: Vec<Value>, profiles: &[Value]) -> Vec<Value> {
-    for v in &mut devices {
-        v.as_object_mut().unwrap().remove("usb_interface");
+    for i in 0..devices.len() {
+        let v = &devices[i];
         let p = resolve_profile(
             profiles,
             v["port"].as_str().unwrap(),
             v["hwid"].as_str().unwrap(),
             v["usb_location"].as_str(),
+            &devices,
         );
+        let v = &mut devices[i];
+        v.as_object_mut().unwrap().remove("usb_interface");
         v["profile"]=json!(p.map(|p|json!({"id":p["id"],"alias":p["alias"],"notes":p["notes"],"baudrate":p["serial"]["baudrate"]})));
     }
     devices
@@ -857,25 +898,25 @@ fn hardware_priority_and_ambiguous_names() {
         json!({"id":"exact","match":{"hwid_exact":hwid}}),
     ];
     assert_eq!(
-        resolve_profile(&profiles, "COM4", hwid, Some("Hub 1")).unwrap()["id"],
+        resolve_profile(&profiles, "COM4", hwid, Some("Hub 1"), &[]).unwrap()["id"],
         "exact"
     );
     assert_eq!(
-        resolve_profile(&profiles, "COM4", generic, Some("Hub 1")).unwrap()["id"],
+        resolve_profile(&profiles, "COM4", generic, Some("Hub 1"), &[]).unwrap()["id"],
         "location"
     );
     assert_eq!(
-        resolve_profile(&profiles, "COM4", generic, None).unwrap()["id"],
+        resolve_profile(&profiles, "COM4", generic, None, &[]).unwrap()["id"],
         "same_type"
     );
     assert_eq!(
-        resolve_profile(&profiles, "COM3", generic, Some(" ")).unwrap()["id"],
+        resolve_profile(&profiles, "COM3", generic, Some(" "), &[]).unwrap()["id"],
         "no_serial"
     );
     assert_eq!(
-        resolve_profile(&profiles, "COM4", "Serial:COM4", None).unwrap()["id"],
+        resolve_profile(&profiles, "COM4", "Serial:COM4", None, &[]).unwrap()["id"],
         "fallback"
     );
-    assert!(resolve_profile(&profiles, "COM9", generic, None).is_none());
+    assert!(resolve_profile(&profiles, "COM9", generic, None, &[]).is_none());
     assert!(find_profile(&profiles, "board").is_err());
 }

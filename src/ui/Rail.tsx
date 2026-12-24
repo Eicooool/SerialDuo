@@ -29,7 +29,6 @@ import {
   copyText,
   isMockMode,
   type Device,
-  type DeviceProfile,
   type PortSnapshot,
 } from '../bridge';
 import { hubStore, runHubAction, useHubSelector, useHubStore } from '../store/hubStore';
@@ -39,7 +38,7 @@ import { sessionPool, useSessionPoolSnapshot } from '../store/sessionPool';
 import { Logo, MenuItem, Popup } from './Popup';
 import { ResizeHandle } from './SplitView';
 import { useText } from './i18n';
-import { resolveDeviceProfile, searchTarget } from './ports';
+import { portAlias, searchTarget } from './ports';
 import { appShortcutPrefix } from './shortcuts';
 import { RAIL_WIDTH, clampRailWidth } from './split';
 
@@ -147,7 +146,7 @@ export function Rail({
   const hub = useHubSelector(s => ({
     devices: s.devices,
     openPorts: s.openPorts,
-    profiles: s.profiles,
+    portProfiles: s.portProfiles,
     portBusy: s.portBusy,
     serviceOnline: s.serviceOnline,
     serviceBusy: s.serviceBusy,
@@ -178,18 +177,8 @@ export function Rail({
   const mock = isMockMode();
   const devicesMap = new Map<string, Device>(hub.devices.map(d => [d.port, d]));
 
-  function getProfile(port: string): DeviceProfile | null {
-    const dev = devicesMap.get(port);
-    return resolveDeviceProfile(port, dev?.hwid, hub.profiles.values(), dev?.usb_location);
-  }
-
   function getAlias(port: string): string {
-    return (
-      getProfile(port)?.alias ||
-      hub.openPorts.get(port)?.profile_alias ||
-      devicesMap.get(port)?.profile?.alias ||
-      ''
-    );
+    return portAlias(port, hub.portProfiles.get(port), devicesMap.get(port), hub.openPorts.get(port));
   }
 
   function getState(port: string): PortVisualState {

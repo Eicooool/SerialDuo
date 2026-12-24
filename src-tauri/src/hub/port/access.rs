@@ -56,10 +56,14 @@ impl State {
 impl Port {
     #[cfg(test)]
     pub fn update_access(&self, cfg: &Shared) -> Result<()> {
-        self.prepare_access(cfg)?();
+        self.prepare_access(cfg, &[])?();
         Ok(())
     }
-    pub fn prepare_access<'a>(&'a self, cfg: &'a Shared) -> Result<impl FnOnce() + 'a> {
+    pub fn prepare_access<'a>(
+        &'a self,
+        cfg: &'a Shared,
+        devices: &[Value],
+    ) -> Result<impl FnOnce() + 'a> {
         let access = Access::new(&cfg.settings)?;
         let profile = {
             let state = self.state.lock();
@@ -69,6 +73,7 @@ impl Port {
                     &self.name,
                     state.hwid.as_str().unwrap_or(""),
                     state.usb_location.as_str(),
+                    devices,
                 )
             } else {
                 cfg.devices()

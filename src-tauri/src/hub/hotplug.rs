@@ -90,6 +90,7 @@ impl Hub {
             let result = self
                 .open_device(
                     info,
+                    devices,
                     &args,
                     &req,
                     move |_, config| create(&target, config),

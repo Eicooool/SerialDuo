@@ -323,21 +323,24 @@ impl Hub {
         req: &Request,
         create: impl FnOnce(&str, &Config) -> Result<Arc<dyn Device>> + Send + 'static,
     ) -> Result<Value> {
+        let devices = blocking(inventory).await?;
         let info = if let Some(current) = self.get(name) {
             current.identity()
         } else {
-            blocking(inventory)
-                .await?
-                .into_iter()
+            devices
+                .iter()
                 .find(|d| d["port"] == name)
+                .cloned()
                 .unwrap_or_else(|| json!({"port":name}))
         };
-        self.open_device(&info, args, req, create, None).await
+        self.open_device(&info, &devices, args, req, create, None)
+            .await
     }
 
     async fn open_device(
         &self,
         info: &Value,
+        devices: &[Value],
         args: &Value,
         req: &Request,
         create: impl FnOnce(&str, &Config) -> Result<Arc<dyn Device>> + Send + 'static,
@@ -357,13 +360,21 @@ impl Hub {
                 json!({"port":name,"expected_hwid":args["hwid"],"actual_hwid":hwid}),
             ));
         }
-        let detected = config::resolve_profile(
-            cfg.devices(),
-            name,
-            hwid.as_str().unwrap_or(""),
-            info["usb_location"].as_str(),
-        );
+        let detect = |devices: &[Value]| {
+            config::resolve_profile(
+                cfg.devices(),
+                name,
+                hwid.as_str().unwrap_or(""),
+                info["usb_location"].as_str(),
+                devices,
+            )
+        };
+        let mut detected = detect(devices);
         if let Some(previous) = &replace {
+            // Only a verified USB interface can identify a moved channel among identical siblings.
+            if detected.is_none() && !info["usb_interface"].is_null() {
+                detected = detect(&[]);
+            }
             if !detected.is_some_and(|p| {
                 previous.has_profile(&p["id"]) && hotplug::matches(p, &previous.identity(), info)
             }) {
@@ -686,8 +697,13 @@ impl Hub {
                 || previous.settings != cfg.settings
                 || previous.profiles != cfg.profiles
             {
+                let devices = if ports.is_empty() || cfg.devices().is_empty() {
+                    Vec::new()
+                } else {
+                    blocking(inventory).await?
+                };
                 for p in &ports {
-                    changes.push(p.prepare_access(&cfg)?);
+                    changes.push(p.prepare_access(&cfg, &devices)?);
                 }
             }
             let mut switched = 0;
