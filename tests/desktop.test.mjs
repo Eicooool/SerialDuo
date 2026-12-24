@@ -164,17 +164,28 @@ async function assertSidebarResize({cdp,run,wait}) {
     const name=bar.querySelector('.hub-brand-name');
     const logo=bar.querySelector('svg').getBoundingClientRect();
     const text=name.getBoundingClientRect();
+    const rect=selector=>document.querySelector(selector).getBoundingClientRect();
+    const center=selector=>{ const r=rect(selector); return r.y+r.height/2; };
+    const footer=rect('.hub-service');
+    const status=document.querySelector('.hub-service-status span');
     return {label:name.textContent,icon:[logo.width,logo.height],text:[text.width,text.height],
+      aligned:bar.getBoundingClientRect().bottom===rect('.sd-topbar').bottom &&
+        footer.top===rect('.term-info').top &&
+        center('.hub-service i')===center('.term-info .hub-service-status i') &&
+        Array.from(document.querySelectorAll('.hub-service button'),el=>el.getBoundingClientRect())
+          .every(r=>r.top>=footer.top && r.bottom<=footer.bottom),
       fits:logo.right<=text.left && text.right<bar.getBoundingClientRect().right &&
-        name.scrollWidth<=name.clientWidth && name.scrollHeight<=name.clientHeight};
+        name.scrollWidth<=name.clientWidth && name.scrollHeight<=name.clientHeight &&
+        status.scrollWidth<=status.clientWidth};
   })()`);
   const initial=await brand();
   assert.equal(initial.label,'SerialDuo');
   assert.deepEqual(initial.icon,[34,24]);
   assert(initial.fits);
+  assert(initial.aligned);
   const mouse=(type,x,buttons)=>cdp('Input.dispatchMouseEvent',{type,x,y:200,buttons,button:'left',clickCount:1});
   await mouse('mousePressed',179,1);
-  for (const [x,width] of [[99,148],[299,300],[215,216],[179,180]]) {
+  for (const [x,width] of [[99,148],[169,170],[299,300],[215,216],[179,180]]) {
     await mouse('mouseMoved',x,1);
     await wait(`document.querySelector('.hub-rail').offsetWidth===${width}`);
     assert.deepEqual(await brand(),initial);

@@ -451,7 +451,6 @@ export function Rail({
               role="option"
               aria-selected={isSelected}
               tabIndex={name === candidate ? 0 : -1}
-              data-long={name.length > 6 || undefined}
               data-menu={contextMenu?.port === name || undefined}
               data-pane-visible={paneTag ? 'true' : undefined}
               title={[name, alias, stateLabels[visualState], dev?.description, dev?.hwid].filter(Boolean).join(' · ')}

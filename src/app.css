@@ -156,18 +156,14 @@ input, textarea, select { user-select: text; }
   flex: none;
   display: flex;
   flex-direction: column;
-  background: var(--bg-sidebar);
+  background: color-mix(in srgb, var(--sd-chrome), var(--sd-canvas));
 }
 
 .hub-brand {
-  display: flex;
-  gap: 5px;
-  align-items: center;
-  height: 48px;
-  flex: none;
+  gap: 6px;
   padding: 0 10px;
-  font-size: 18px;
-  font-weight: 700;
+  font-size: 16px;
+  font-weight: 600;
 }
 
 .hub-brand-name {
@@ -232,7 +228,7 @@ input, textarea, select { user-select: text; }
 
 .hub-rail > .search-box {
   height: 30px;
-  margin: 6px 10px 0;
+  margin: 10px 10px 0;
   gap: 6px;
   padding-inline: 7px;
   font-size: 13px;
@@ -297,7 +293,7 @@ input, textarea, select { user-select: text; }
   gap: 2px;
 }
 
-.hub-rail :is(.hub-count, .hub-service) .icon-button {
+.hub-rail .hub-count .icon-button {
   width: 27px;
   height: 28px;
 }
@@ -346,13 +342,13 @@ input, textarea, select { user-select: text; }
 .hub-list button[role="option"][aria-selected=true] {
   position: relative;
   color: var(--rail-ink);
-  background: var(--brand-soft-bg);
+  background: var(--sd-row-active);
 }
 
 .hub-list button[role="option"][aria-selected=true]::before {
   content: "";
   position: absolute;
-  inset: 3px auto 3px 0;
+  inset: 6px auto 6px 0;
   width: 3px;
   border-radius: 4px;
   background: var(--brand-primary);
@@ -412,7 +408,8 @@ input, textarea, select { user-select: text; }
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 14px;
+  font-size: 13px;
+  font-weight: 600;
   color: var(--text-primary);
   min-width: 0;
 }
@@ -420,10 +417,6 @@ input, textarea, select { user-select: text; }
 .port-item-top b span {
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.hub-list button[data-long=true] .port-item-top b {
-  font-size: 13px;
 }
 
 .port-pin-icon {
@@ -505,21 +498,29 @@ input, textarea, select { user-select: text; }
   display: flex;
   align-items: center;
   flex: none;
-  padding: 0 5px 0 9px;
-  height: 42px;
+  padding: 0 5px 0 10px;
   gap: 1px;
-  border-top: 1px solid var(--border-light);
+}
+
+.hub-service .icon-button {
+  width: 26px;
+  height: 24px;
+}
+
+.hub-service :focus-visible {
+  outline-offset: -2px;
 }
 
 .hub-service-status {
   flex: 1;
   min-width: 0;
-  height: 34px;
+  height: 24px;
   justify-content: flex-start;
-  padding: 0 2px;
+  padding: 0 2px 0 6px;
   gap: 6px;
   font-size: 12px;
-  color: var(--rail-ink);
+  font-weight: 500;
+  color: var(--text-primary);
 }
 
 .hub-service-status:hover {
@@ -602,8 +603,8 @@ input, textarea, select { user-select: text; }
 
 .hub-bell-badge {
   position: absolute;
-  top: 2px;
-  right: 2px;
+  top: 0;
+  right: 0;
   min-width: 15px;
   height: 15px;
   padding: 0 4px;
@@ -1220,6 +1221,7 @@ button.sd-select > svg {
   position: absolute;
   inset: 0 0 0 auto;
   width: 1px;
+  background: var(--sd-line);
 }
 
 .hub-split-handle::before {

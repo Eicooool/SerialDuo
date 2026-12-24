@@ -43,20 +43,24 @@
 }
 
 /* ---------- Unified Frameless 44px Top Bar ---------- */
+.hub-brand,
 .hub-header.sd-topbar {
   height: 44px;
   min-height: 44px;
-  padding: 0 0 0 10px;
   background: var(--sd-chrome);
-  border-bottom: 0;
   box-shadow: inset 0 -1px var(--sd-line);
   display: flex;
-  flex-direction: row;
   align-items: center;
+  flex: none;
+}
+
+.hub-header.sd-topbar {
+  padding: 0 0 0 10px;
+  border-bottom: 0;
+  flex-direction: row;
   justify-content: flex-start;
   overflow: hidden;
   gap: 8px;
-  flex: none;
   container: header / inline-size;
 }
 
@@ -960,14 +964,18 @@
 }
 
 /* ---------- Ultra-Slim 28px Studio Status Bar ---------- */
+.hub-service,
 .term-panel .term-info {
   height: 28px;
   min-height: 28px;
+  background: var(--sd-chrome);
+  border-top: 1px solid var(--sd-line);
+}
+
+.term-panel .term-info {
   padding: 0 10px;
   flex-wrap: nowrap;
   overflow: hidden;
-  background: var(--sd-chrome);
-  border-top: 1px solid var(--sd-line);
   color: var(--text-secondary);
   font-size: 12px;
   gap: 8px;
@@ -1141,12 +1149,6 @@
   color: var(--text-disabled);
   font-family: var(--mono);
   white-space: nowrap;
-}
-
-/* ---------- Rail subtle Studio harmony ---------- */
-.hub-rail {
-  background: var(--sd-chrome);
-  border-right: 1px solid var(--sd-line);
 }
 
 @container header (width < 1050px) {
