@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.3.2 — 2026-12-24
+
+- Fixed profile matching on multi-port USB adapters such as the CH344. You can pin and unpin each port independently, even when the ports report the same USB serial number and location.
+- When two ports share a model-wide profile, unplugging a pinned port leaves the other port's access policy in effect.
+- The sidebar and tabs now show the port name once unless you set a custom alias. A default name from another port no longer appears before the active port.
+- Aligned the sidebar header and status bar with the terminal in both light and dark themes. Narrower sidebars leave more room for the service status.
+
 ## 2.3.1 — 2026-12-23
 
 - Fixed a race that could report a disconnected serial device as suspended and leave buffered bytes out of a capture.

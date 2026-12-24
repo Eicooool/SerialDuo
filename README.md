@@ -21,13 +21,13 @@ Keep the serial port open in SerialDuo while Codex reads the same output over MC
 
 ## Quick start
 
-Download [SerialDuo 2.3.1 for Windows x64](https://github.com/Eicooool/SerialDuo/releases/tag/v2.3.1) or [build from source](#build-from-source). If you use 2.2.x or earlier, read [Exit and update](#exit-and-update) before upgrading.
+Download [SerialDuo 2.3.2 for Windows x64](https://github.com/Eicooool/SerialDuo/releases/tag/v2.3.2) or [build from source](#build-from-source). If you use 2.2.x or earlier, read [Exit and update](#exit-and-update) before upgrading.
 
-| For | 2.3.1 package | Getting started |
+| For | 2.3.2 package | Getting started |
 | --- | --- | --- |
-| Everyday desktop use | `SerialDuo_2.3.1_x64-setup.exe` | Install and launch from the Start menu |
-| A desktop and scripts in one folder | `SerialDuo-2.3.1-windows-x64.zip` | Extract and run `SerialDuo.exe`. The CLI and MCP executables are alongside it |
-| Scripts and headless machines | `serialduo-cli-2.3.1-windows-x64.zip` | Extract and run `serialduo-cli.exe --help` |
+| Everyday desktop use | `SerialDuo_2.3.2_x64-setup.exe` | Install and launch from the Start menu |
+| A desktop and scripts in one folder | `SerialDuo-2.3.2-windows-x64.zip` | Extract and run `SerialDuo.exe`. The CLI and MCP executables are alongside it |
+| Scripts and headless machines | `serialduo-cli-2.3.2-windows-x64.zip` | Extract and run `serialduo-cli.exe --help` |
 | An MCPB host | `serialduo-mcp-win32.mcpb` | Import the bundle in your client. It includes `server/serialduo-mcp.exe` |
 
 The desktop needs the WebView2 Runtime. The standalone CLI and MCP server run without it. Portable and installed copies share user data by default. See [Logs and settings](#logs-and-settings) to keep data beside the executable.

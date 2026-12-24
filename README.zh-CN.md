@@ -19,13 +19,13 @@
 
 ## 快速上手
 
-下载 [SerialDuo 2.3.1 Windows x64 版](https://github.com/Eicooool/SerialDuo/releases/tag/v2.3.1)，或[从源码构建](#源码与许可)。从 2.2.x 及更早版本升级时，请先看[退出与更新](#退出与更新)。
+下载 [SerialDuo 2.3.2 Windows x64 版](https://github.com/Eicooool/SerialDuo/releases/tag/v2.3.2)，或[从源码构建](#源码与许可)。从 2.2.x 及更早版本升级时，请先看[退出与更新](#退出与更新)。
 
-| 使用场景 | 2.3.1 文件 | 启动方式 |
+| 使用场景 | 2.3.2 文件 | 启动方式 |
 | --- | --- | --- |
-| 日常桌面调试 | `SerialDuo_2.3.1_x64-setup.exe` | 安装后从开始菜单打开 |
-| 免安装，桌面和脚本一起用 | `SerialDuo-2.3.1-windows-x64.zip` | 解压后运行 `SerialDuo.exe`，同目录有 CLI 和 MCP |
-| 脚本、自动化或无桌面环境 | `serialduo-cli-2.3.1-windows-x64.zip` | 解压后运行 `serialduo-cli.exe --help` |
+| 日常桌面调试 | `SerialDuo_2.3.2_x64-setup.exe` | 安装后从开始菜单打开 |
+| 免安装，桌面和脚本一起用 | `SerialDuo-2.3.2-windows-x64.zip` | 解压后运行 `SerialDuo.exe`，同目录有 CLI 和 MCP |
+| 脚本、自动化或无桌面环境 | `serialduo-cli-2.3.2-windows-x64.zip` | 解压后运行 `serialduo-cli.exe --help` |
 | 支持 MCPB 的客户端 | `serialduo-mcp-win32.mcpb` | 在客户端导入，内含 `server/serialduo-mcp.exe` |
 
 桌面窗口需要 WebView2 运行时。独立 CLI 和 MCP 无需 WebView2。免安装版默认与安装版共享数据，随程序携带数据的方法见[日志与配置](#日志与配置)。
